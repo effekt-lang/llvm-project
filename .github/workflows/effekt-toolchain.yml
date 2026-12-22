@@ -86,7 +86,10 @@ jobs:
           retention-days: 7
 
   release:
+    # publishes whatever was built: a platform whose build failed (macOS runners are scarce) can be built elsewhere
+    # and uploaded with gh release upload <tag> effektcc-<platform>.tar.xz
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -101,4 +104,5 @@ jobs:
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
                  --title "$TAG" --notes "clang and LLD with effektcc, built from $GITHUB_SHA."
+          ls effektcc-*.tar.xz >/dev/null 2>&1 || { echo "no build succeeded"; exit 1; }
           gh release upload "$TAG" effektcc-*.tar.xz --repo "$GITHUB_REPOSITORY" --clobber
