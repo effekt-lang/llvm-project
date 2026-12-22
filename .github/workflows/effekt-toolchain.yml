@@ -1,0 +1,104 @@
+# Builds clang and LLD with effektcc for Effekt's LLVM backend and attaches them to a release.
+#
+# Runs when a tag effektcc-* is pushed (the release is named after the tag), or by hand from the
+# Actions tab (then pass the tag of an existing release, or a new one, to upload to).
+name: Effekt toolchain
+
+on:
+  push:
+    tags: ['effektcc-*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to upload to (created at the run's commit if missing)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: effekt-toolchain-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'effekt-lang/llvm-project'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            name: macos-arm64
+          - os: ubuntu-24.04-arm
+            name: linux-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install ninja and ccache (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja ccache
+
+      - name: Install ninja and ccache (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.name }}-
+
+      - name: Configure
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: |
+          cmake -G Ninja -S llvm -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_ENABLE_PROJECTS="clang;lld" \
+            -DLLVM_TARGETS_TO_BUILD=AArch64 \
+            -DLLVM_ENABLE_ASSERTIONS=OFF \
+            -DLLVM_CCACHE_BUILD=ON \
+            -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_DISTRIBUTION_COMPONENTS="clang;lld;clang-resource-headers" \
+            -DCMAKE_INSTALL_PREFIX="$PWD/effektcc-${{ matrix.name }}"
+
+      - name: Build
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 2G
+        run: |
+          ninja -C build install-distribution
+          ccache -s
+
+      - name: Package
+        run: tar -cJf effektcc-${{ matrix.name }}.tar.xz effektcc-${{ matrix.name }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: effektcc-${{ matrix.name }}
+          path: effektcc-${{ matrix.name }}.tar.xz
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+                 --title "$TAG" --notes "clang and LLD with effektcc, built from $GITHUB_SHA."
+          gh release upload "$TAG" effektcc-*.tar.xz --repo "$GITHUB_REPOSITORY" --clobber
