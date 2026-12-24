@@ -637,6 +637,11 @@ void DeadArgumentEliminationPass::markValue(const RetOrArg &RA, Liveness L,
 /// only needs to guarantee they have the same return type.
 bool DeadArgumentEliminationPass::markFnOrRetTyFrozenOnMusttail(
     const Function &F) {
+  // effektcc: guaranteed tail calls between functions of any parameters
+  if (F.getCallingConv() == CallingConv::Effekt) {
+    markRetTyFrozen(F);
+    return false;
+  }
   if (F.getCallingConv() != CallingConv::SwiftTail ||
       F.getCallingConv() != CallingConv::Tail) {
     markFrozen(F);
