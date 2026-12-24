@@ -1071,8 +1071,8 @@ def CC_X86_64_Preserve_None : CallingConv<[
 ]>;
 
 // Effekt (see X86EffektFrames.cpp): like preserve_none, but for guaranteed tail
-// calls between functions of any signature. All arguments are passed in
-// registers; lowering rejects an argument that would go on the stack. The
+// calls between functions of any signature. Arguments that do not fit in
+// registers go in a global, not on the stack (see X86ISelLoweringCall.cpp). The
 // registers that C preserves come first. Not used are
 //   - RSP        the stack pointer of the C stack
 //   - R15        the stack pointer of Effekt's stack
