@@ -36,15 +36,33 @@ define effektcc i64 @frame(i64 %x, ptr %object) {
 ; CHECK-NEXT:  movq %rax, %r14
 ; CHECK-NEXT:  movq %rdx, %r15
 ; CHECK-NEXT:  jmp
-; The sharer and the eraser.
+; The sharer and the eraser. Only freeing an object is a call.
 ; CHECK:       [[SHARER]]:
-; CHECK:       callq effekt_frame_share_object
+; CHECK-NEXT:  movq [[OFFSET:[0-9]+]](%rdi), %rsi
+; CHECK-NEXT:  testq %rsi, %rsi
+; CHECK-NEXT:  je [[SHARED:.Ltmp[0-9]+]]
+; CHECK-NEXT:  incq (%rsi)
+; CHECK-NEXT:  [[SHARED]]:
 ; CHECK:       addq -16(%rax), %rax
 ; CHECK-NEXT:  jmpq *%rax
 ; CHECK-NEXT:  [[ERASER]]:
-; CHECK:       callq effekt_frame_erase_object
+; CHECK-NEXT:  movq [[OFFSET]](%rdi), %rsi
+; CHECK-NEXT:  testq %rsi, %rsi
+; CHECK-NEXT:  je [[ERASED:.Ltmp[0-9]+]]
+; CHECK-NEXT:  movq (%rsi), %rax
+; CHECK-NEXT:  testq %rax, %rax
+; CHECK-NEXT:  je [[FREE:.Ltmp[0-9]+]]
+; CHECK-NEXT:  decq %rax
+; CHECK-NEXT:  movq %rax, (%rsi)
+; CHECK-NEXT:  [[ERASED]]:
 ; CHECK:       addq -8(%rax), %rax
 ; CHECK-NEXT:  jmpq *%rax
+; CHECK-NEXT:  [[FREE]]:
+; CHECK-NEXT:  pushq %rdi
+; CHECK-NEXT:  movq %rsi, %rdi
+; CHECK-NEXT:  callq effekt_frame_erase_object
+; CHECK-NEXT:  popq %rdi
+; CHECK-NEXT:  jmp [[ERASED]]
   %r = call effektcc i64 @callee(i64 %x) [ "deopt"(i64 1, ptr %object) ]
   %p = ptrtoint ptr %object to i64
   %s = add i64 %r, %p

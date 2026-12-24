@@ -926,40 +926,77 @@ void X86AsmPrinter::emitEffektFrameRoutine(ArrayRef<uint64_t> Layout,
              .addImm(Offset)
              .addReg(0));
   };
-  MCRegister Base = X86::RDI;
-  if (!Entries.empty()) {
-    // push rbx; mov rbx, rdi
-    Base = X86::RBX;
-    Emit(MCInstBuilder(X86::PUSH64r).addReg(X86::RBX));
-    Emit(MCInstBuilder(X86::MOV64rr).addReg(X86::RBX).addReg(X86::RDI));
-  }
-  for (uint64_t Entry : Entries) {
-    const char *Routine;
-    switch (Entry & 3) {
-    case 1:
-      Routine =
-          Share ? "effekt_frame_share_object" : "effekt_frame_erase_object";
-      break;
-    case 2:
-      Routine = Share ? "effekt_frame_share_resumption"
-                      : "effekt_frame_erase_resumption";
-      break;
-    default:
-      Routine = Share ? "effekt_share" : "effekt_erase";
-      break;
-    }
-    // mov rdi, [rbx + offset]; call routine
-    Memory(X86::MOV64rm, X86::RDI, X86::RBX, Entry >> 2);
+  auto Jump = [&](MCSymbol *Target, X86::CondCode Condition) {
+    Emit(MCInstBuilder(X86::JCC_1)
+             .addExpr(MCSymbolRefExpr::create(Target, OutContext))
+             .addImm(Condition));
+  };
+  auto Test = [&](MCRegister Reg) {
+    Emit(MCInstBuilder(X86::TEST64rr).addReg(Reg).addReg(Reg));
+  };
+  // push rdi; load the argument into rdi; call Routine; pop rdi
+  // The push also aligns the stack for the call.
+  auto Call = [&](const char *Routine, function_ref<void()> LoadArgument) {
+    Emit(MCInstBuilder(X86::PUSH64r).addReg(X86::RDI));
+    LoadArgument();
     Emit(MCInstBuilder(X86::CALL64pcrel32)
              .addExpr(MCSymbolRefExpr::create(GetExternalSymbolSymbol(Routine),
                                               OutContext)));
+    Emit(MCInstBuilder(X86::POP64r).addReg(X86::RDI));
+  };
+  // Where objects are freed, out of line: the label to come from (with the
+  // object in rsi) and the one to go back to
+  SmallVector<std::pair<MCSymbol *, MCSymbol *>> Frees;
+  // The reference count is the first word of an object or a resumption, and 0
+  // for the last reference. Only objects may be null.
+  for (uint64_t Entry : Entries) {
+    int64_t Offset = Entry >> 2;
+    bool IsObject = (Entry & 3) == 1;
+    bool IsResumption = (Entry & 3) == 2;
+    if (IsObject || (IsResumption && Share)) {
+      MCSymbol *Done = OutContext.createTempSymbol();
+      Memory(X86::MOV64rm, X86::RSI, X86::RDI, Offset);
+      if (IsObject) {
+        Test(X86::RSI);
+        Jump(Done, X86::COND_E);
+      }
+      if (Share) {
+        // inc qword ptr [rsi]
+        Emit(MCInstBuilder(X86::INC64m)
+                 .addReg(X86::RSI)
+                 .addImm(1)
+                 .addReg(0)
+                 .addImm(0)
+                 .addReg(0));
+      } else {
+        MCSymbol *Free = OutContext.createTempSymbol();
+        Frees.push_back({Free, Done});
+        Memory(X86::MOV64rm, X86::RAX, X86::RSI, 0);
+        Test(X86::RAX);
+        Jump(Free, X86::COND_E);
+        Emit(MCInstBuilder(X86::DEC64r).addReg(X86::RAX).addReg(X86::RAX));
+        // mov [rsi], rax
+        Emit(MCInstBuilder(X86::MOV64mr)
+                 .addReg(X86::RSI)
+                 .addImm(1)
+                 .addReg(0)
+                 .addImm(0)
+                 .addReg(0)
+                 .addReg(X86::RAX));
+      }
+      OutStreamer->emitLabel(Done);
+      continue;
+    }
+    const char *Routine = IsResumption ? "effekt_frame_erase_resumption"
+                          : Share      ? "effekt_share"
+                                       : "effekt_erase";
+    Call(Routine,
+         [&] { Memory(X86::MOV64rm, X86::RDI, X86::RDI, Offset); });
   }
   // rax = the return address of the next frame, at start + size; rdi = the
   // start of the next frame, after it
-  Memory(X86::MOV64rm, X86::RAX, Base, Size);
-  Memory(X86::LEA64r, X86::RDI, Base, Size + 8);
-  if (!Entries.empty())
-    Emit(MCInstBuilder(X86::POP64r).addReg(X86::RBX));
+  Memory(X86::MOV64rm, X86::RAX, X86::RDI, Size);
+  Memory(X86::LEA64r, X86::RDI, X86::RDI, Size + 8);
   // rax += the offset of the next sharer or eraser
   Emit(MCInstBuilder(X86::ADD64rm)
            .addReg(X86::RAX)
@@ -970,6 +1007,14 @@ void X86AsmPrinter::emitEffektFrameRoutine(ArrayRef<uint64_t> Layout,
            .addImm(Share ? -16 : -8)
            .addReg(0));
   Emit(MCInstBuilder(X86::JMP64r).addReg(X86::RAX));
+  for (auto [Free, Done] : Frees) {
+    OutStreamer->emitLabel(Free);
+    Call("effekt_frame_erase_object", [&] {
+      Emit(MCInstBuilder(X86::MOV64rr).addReg(X86::RDI).addReg(X86::RSI));
+    });
+    Emit(MCInstBuilder(X86::JMP_1)
+             .addExpr(MCSymbolRefExpr::create(Done, OutContext)));
+  }
 }
 
 void X86AsmPrinter::LowerFAULTING_OP(const MachineInstr &FaultingMI,
