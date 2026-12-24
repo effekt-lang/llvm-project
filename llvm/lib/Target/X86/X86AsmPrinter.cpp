@@ -133,6 +133,13 @@ void X86AsmPrinter::emitFunctionBodyEnd() {
         static_cast<X86TargetStreamer *>(OutStreamer->getTargetStreamer());
     XTS->emitFPOEndProc();
   }
+  for (auto &[Layout, Routines] : EffektFrameRoutines) {
+    OutStreamer->emitLabel(Routines.first);
+    emitEffektFrameRoutine(Layout, /*Share=*/true);
+    OutStreamer->emitLabel(Routines.second);
+    emitEffektFrameRoutine(Layout, /*Share=*/false);
+  }
+  EffektFrameRoutines.clear();
 }
 
 uint32_t X86AsmPrinter::MaskKCFIType(uint32_t Value) {

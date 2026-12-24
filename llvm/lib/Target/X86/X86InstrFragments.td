@@ -287,6 +287,13 @@ def X86call    : SDNode<"X86ISD::CALL",     SDT_X86Call,
                         [SDNPHasChain, SDNPOutGlue, SDNPOptInGlue,
                          SDNPVariadic]>;
 
+// Follows a C call from an effektcc function with arguments on the stack, and
+// gives their size (see X86EffektFrames.cpp).
+def X86effektcargsend : SDNode<"X86ISD::EFFEKT_CARGS_END",
+                               SDTypeProfile<0, 1, [SDTCisVT<0, i64>]>,
+                               [SDNPHasChain, SDNPSideEffect, SDNPOptInGlue,
+                                SDNPOutGlue]>;
+
 // Pseudo for a OBJC call that gets emitted together with a special
 // marker instruction.
 def X86call_rvmarker  : SDNode<"X86ISD::CALL_RVMARKER",     SDT_X86Call,

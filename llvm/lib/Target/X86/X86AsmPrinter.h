@@ -108,6 +108,14 @@ private:
   void LowerSTACKMAP(const MachineInstr &MI);
   void LowerPATCHPOINT(const MachineInstr &MI, X86MCInstLower &MCIL);
   void LowerSTATEPOINT(const MachineInstr &MI, X86MCInstLower &MCIL);
+
+  /// The sharer and eraser of each frame layout of the current function that an
+  /// effekt statepoint returns to, by layout: the entries of
+  /// effektFrameDescriptor, then the frame size.
+  std::map<std::vector<uint64_t>, std::pair<MCSymbol *, MCSymbol *>>
+      EffektFrameRoutines;
+  void emitEffektFrameDescriptor(const MachineInstr &MI, MCSymbol *Ret);
+  void emitEffektFrameRoutine(ArrayRef<uint64_t> Layout, bool Share);
   void LowerFAULTING_OP(const MachineInstr &MI, X86MCInstLower &MCIL);
   void LowerPATCHABLE_OP(const MachineInstr &MI, X86MCInstLower &MCIL);
 

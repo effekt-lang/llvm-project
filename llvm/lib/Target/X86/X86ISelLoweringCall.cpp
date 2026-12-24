@@ -710,7 +710,11 @@ bool X86TargetLowering::CanLowerReturn(
 
   SmallVector<CCValAssign, 16> RVLocs;
   CCState CCInfo(CallConv, isVarArg, MF, RVLocs, Context);
-  return CCInfo.CheckReturn(Outs, RetCC_X86);
+  bool Fits = CCInfo.CheckReturn(Outs, RetCC_X86);
+  if (!Fits && CallConv == CallingConv::Effekt)
+    reportFatalUsageError("effektcc: the results of a function or call in " +
+                          MF.getName() + " do not fit in registers");
+  return Fits;
 }
 
 const MCPhysReg *X86TargetLowering::getScratchRegisters(CallingConv::ID) const {
@@ -1299,6 +1303,7 @@ static bool mayTailCallThisCC(CallingConv::ID CC) {
   case CallingConv::Win64:
   case CallingConv::X86_64_SysV:
   case CallingConv::PreserveNone:
+  case CallingConv::Effekt:
   // Callee pop conventions:
   case CallingConv::X86_ThisCall:
   case CallingConv::X86_StdCall:
@@ -1757,6 +1762,10 @@ SDValue X86TargetLowering::LowerFormalArguments(
     CCInfo.AnalyzeArgumentsSecondPass(Ins, CC_X86);
   }
 
+  if (CallConv == CallingConv::Effekt && CCInfo.getStackSize() != 0)
+    reportFatalUsageError("effektcc: the arguments of " + MF.getName() +
+                          " do not fit in registers");
+
   // The next loop assumes that the locations are in the same order of the
   // input arguments.
   assert(isSortedByValueNo(ArgLocs) &&
@@ -2162,7 +2171,26 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   // sibling calls to avoid unnecessary argument copies.
   bool IsMustTail = CLI.CB && CLI.CB->isMustTailCall();
   bool IsSibcall = false;
-  if (isTailCall) {
+  // An effektcc function returns on Effekt's stack, any other function on the C
+  // stack: neither can return in place of the other. Between effektcc functions
+  // every tail call is a sibling call: all arguments are in registers, and all
+  // functions return in the same ones and preserve none.
+  const bool IsEffektCaller =
+      MF.getFunction().getCallingConv() == CallingConv::Effekt;
+  const bool IsEffektCallee = CallConv == CallingConv::Effekt;
+  if (IsEffektCallee && CCInfo.getStackSize() != 0)
+    reportFatalUsageError("effektcc: the arguments of a call in " +
+                          MF.getName() + " do not fit in registers");
+  if (IsEffektCallee && !IsEffektCaller)
+    reportFatalUsageError("effektcc: a call from a function of another calling "
+                          "convention (it cannot switch stacks): " +
+                          MF.getName());
+  if (IsEffektCaller != IsEffektCallee)
+    isTailCall = false;
+
+  if (isTailCall && IsEffektCallee) {
+    IsSibcall = true;
+  } else if (isTailCall) {
     IsSibcall = isEligibleForSiblingCallOpt(CLI, CCInfo, ArgLocs);
     isTailCall = IsSibcall || IsMustTail || ShouldGuaranteeTCO;
   }
@@ -2198,6 +2226,17 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     // But only set if delta is greater than previous delta.
     if (FPDiff < X86Info->getTCReturnAddrDelta())
       X86Info->setTCReturnAddrDelta(FPDiff);
+  }
+
+  // The frames of effektcc functions are on Effekt's stack. A C call from one
+  // passes its stack arguments on the C stack, where rsp will be (see
+  // X86EffektFrames.cpp); the call sequence itself reserves nothing.
+  // EFFEKT_CARGS_END tells that pass their size. The two words above them are
+  // for the pass.
+  uint64_t EffektCArgBytes = 0;
+  if (IsEffektCaller && !IsEffektCallee && NumBytes != 0) {
+    EffektCArgBytes = alignTo(NumBytes, 16);
+    NumBytes = 0;
   }
 
   unsigned NumBytesToPush = NumBytes;
@@ -2309,6 +2348,18 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   if (!IsSibcall && !IsMustTail)
     Chain = DAG.getCALLSEQ_START(Chain, NumBytesToPush,
                                  NumBytes - NumBytesToPush, dl);
+
+  if (EffektCArgBytes) {
+    EVT PtrVT = getPointerTy(DAG.getDataLayout());
+    SDValue CStack = DAG.getLoad(
+        PtrVT, dl, Chain,
+        LowerExternalSymbol(DAG.getExternalSymbol("effekt_c_stack", PtrVT),
+                            DAG),
+        MachinePointerInfo());
+    Chain = CStack.getValue(1);
+    StackPtr = DAG.getNode(ISD::SUB, dl, PtrVT, CStack,
+                           DAG.getConstant(EffektCArgBytes + 16, dl, PtrVT));
+  }
 
   SDValue RetAddrFrIdx;
   // Load return address for tail calls.
@@ -2775,6 +2826,14 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   if (!IsSibcall) {
     Chain = DAG.getCALLSEQ_END(Chain, NumBytesToPop, NumBytesForCalleeToPop,
                                InGlue, dl);
+    InGlue = Chain.getValue(1);
+  }
+
+  if (EffektCArgBytes) {
+    Chain = DAG.getNode(X86ISD::EFFEKT_CARGS_END, dl,
+                        DAG.getVTList(MVT::Other, MVT::Glue), Chain,
+                        DAG.getTargetConstant(EffektCArgBytes, dl, MVT::i64),
+                        InGlue);
     InGlue = Chain.getValue(1);
   }
 

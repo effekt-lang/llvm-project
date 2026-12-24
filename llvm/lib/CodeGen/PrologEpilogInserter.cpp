@@ -1135,9 +1135,22 @@ void PEIImpl::calculateFrameObjectOffsets(MachineFunction &MF) {
     else
       StackAlign = TFI.getTransientStackAlign();
     // effektcc frames live on Effekt's stack, which is aligned to 8 bytes (see
-    // AArch64EffektFrames.cpp)
-    if (MF.getFunction().getCallingConv() == CallingConv::Effekt)
-      StackAlign = Align(8);
+    // AArch64EffektFrames.cpp). On x86 it is aligned like the C stack, as SSE
+    // instructions rely on it (see X86EffektFrames.cpp).
+    // There, an effektcc function without stack objects that calls only C
+    // functions, which run on the C stack, needs no frame for the alignment.
+    if (MF.getFunction().getCallingConv() == CallingConv::Effekt) {
+      auto CallsEffekt = [&] {
+        return llvm::any_of(MF, [](const MachineBasicBlock &MBB) {
+          return llvm::any_of(MBB, [](const MachineInstr &MI) {
+            return MI.getOpcode() == TargetOpcode::STATEPOINT;
+          });
+        });
+      };
+      if (!MF.getTarget().getTargetTriple().isX86() ||
+          (Offset == LocalAreaOffset && !CallsEffekt()))
+        StackAlign = Align(8);
+    }
 
     // If the frame pointer is eliminated, all frame offsets will be relative to
     // SP not FP. Align to MaxAlign so this works.

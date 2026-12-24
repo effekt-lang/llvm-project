@@ -18,6 +18,7 @@
 #include "MCTargetDesc/X86MCAsmInfo.h"
 #include "MCTargetDesc/X86ShuffleDecode.h"
 #include "MCTargetDesc/X86TargetStreamer.h"
+#include "X86.h"
 #include "X86AsmPrinter.h"
 #include "X86MachineFunctionInfo.h"
 #include "X86RegisterInfo.h"
@@ -836,6 +837,31 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
       break;
     }
 
+    if (isEffektStatepoint(MI)) {
+      // lea r11, [rip + ret]; mov [r15], r11; jmp target; ret:
+      // the frame has a slot for the return address (see X86EffektFrames.cpp)
+      MCSymbol *Ret = OutContext.createTempSymbol();
+      EmitAndCountInstruction(MCInstBuilder(X86::LEA64r)
+                                  .addReg(X86::R11)
+                                  .addReg(X86::RIP)
+                                  .addImm(1)
+                                  .addReg(0)
+                                  .addExpr(MCSymbolRefExpr::create(Ret, OutContext))
+                                  .addReg(0));
+      EmitAndCountInstruction(MCInstBuilder(X86::MOV64mr)
+                                  .addReg(X86::R15)
+                                  .addImm(1)
+                                  .addReg(0)
+                                  .addImm(0)
+                                  .addReg(0)
+                                  .addReg(X86::R11));
+      MCInst Jump;
+      Jump.setOpcode(CallOpcode == X86::CALL64r ? X86::JMP64r : X86::JMP_4);
+      Jump.addOperand(CallTargetMCOp);
+      EmitAndCountInstruction(Jump);
+      return emitEffektFrameDescriptor(MI, Ret);
+    }
+
     // Emit call
     MCInst CallInst;
     CallInst.setOpcode(CallOpcode);
@@ -850,6 +876,100 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
   MCSymbol *MILabel = Ctx.createTempSymbol();
   OutStreamer->emitLabel(MILabel);
   SM.recordStatepoint(*MILabel, MI);
+}
+
+// After a call between effektcc functions, which is a jump: the offsets from the
+// return address to the sharer and the eraser of the frame, then the label of
+// the return address, as on AArch64.
+void X86AsmPrinter::emitEffektFrameDescriptor(const MachineInstr &MI,
+                                              MCSymbol *Ret) {
+  std::vector<uint64_t> Layout;
+  for (uint32_t Entry : effektFrameDescriptor(MI))
+    if (Entry != 0)
+      Layout.push_back(Entry);
+  Layout.push_back(MF->getFrameInfo().getStackSize());
+  auto [It, Inserted] = EffektFrameRoutines.try_emplace(Layout);
+  if (Inserted)
+    It->second = {OutContext.createTempSymbol("effekt_sharer"),
+                  OutContext.createTempSymbol("effekt_eraser")};
+  for (MCSymbol *Routine : {It->second.first, It->second.second})
+    OutStreamer->emitValue(
+        MCBinaryExpr::createSub(MCSymbolRefExpr::create(Routine, OutContext),
+                                MCSymbolRefExpr::create(Ret, OutContext),
+                                OutContext),
+        8);
+  OutStreamer->emitLabel(Ret);
+}
+
+// The sharer (or eraser) of a frame on Effekt's stack, with the C calling
+// convention: it receives the start of the frame, shares (or erases) the
+// values the layout lists, and tail calls the sharer (or eraser) of the next
+// frame, found from its return address. The one at the bottom of a stack
+// returns.
+void X86AsmPrinter::emitEffektFrameRoutine(ArrayRef<uint64_t> Layout,
+                                           bool Share) {
+  ArrayRef<uint64_t> Entries = Layout.drop_back();
+  uint64_t Size = Layout.back();
+  if (!isInt<32>(Size + 8))
+    report_fatal_error("effektcc: a frame of 2 GiB or more");
+  auto Emit = [&](const MCInst &Inst) {
+    OutStreamer->emitInstruction(Inst, getSubtargetInfo());
+  };
+  // Instruction Reg, [Base + Offset]
+  auto Memory = [&](unsigned Opcode, MCRegister Reg, MCRegister Base,
+                    int64_t Offset) {
+    Emit(MCInstBuilder(Opcode)
+             .addReg(Reg)
+             .addReg(Base)
+             .addImm(1)
+             .addReg(0)
+             .addImm(Offset)
+             .addReg(0));
+  };
+  MCRegister Base = X86::RDI;
+  if (!Entries.empty()) {
+    // push rbx; mov rbx, rdi
+    Base = X86::RBX;
+    Emit(MCInstBuilder(X86::PUSH64r).addReg(X86::RBX));
+    Emit(MCInstBuilder(X86::MOV64rr).addReg(X86::RBX).addReg(X86::RDI));
+  }
+  for (uint64_t Entry : Entries) {
+    const char *Routine;
+    switch (Entry & 3) {
+    case 1:
+      Routine =
+          Share ? "effekt_frame_share_object" : "effekt_frame_erase_object";
+      break;
+    case 2:
+      Routine = Share ? "effekt_frame_share_resumption"
+                      : "effekt_frame_erase_resumption";
+      break;
+    default:
+      Routine = Share ? "effekt_share" : "effekt_erase";
+      break;
+    }
+    // mov rdi, [rbx + offset]; call routine
+    Memory(X86::MOV64rm, X86::RDI, X86::RBX, Entry >> 2);
+    Emit(MCInstBuilder(X86::CALL64pcrel32)
+             .addExpr(MCSymbolRefExpr::create(GetExternalSymbolSymbol(Routine),
+                                              OutContext)));
+  }
+  // rax = the return address of the next frame, at start + size; rdi = the
+  // start of the next frame, after it
+  Memory(X86::MOV64rm, X86::RAX, Base, Size);
+  Memory(X86::LEA64r, X86::RDI, Base, Size + 8);
+  if (!Entries.empty())
+    Emit(MCInstBuilder(X86::POP64r).addReg(X86::RBX));
+  // rax += the offset of the next sharer or eraser
+  Emit(MCInstBuilder(X86::ADD64rm)
+           .addReg(X86::RAX)
+           .addReg(X86::RAX)
+           .addReg(X86::RAX)
+           .addImm(1)
+           .addReg(0)
+           .addImm(Share ? -16 : -8)
+           .addReg(0));
+  Emit(MCInstBuilder(X86::JMP64r).addReg(X86::RAX));
 }
 
 void X86AsmPrinter::LowerFAULTING_OP(const MachineInstr &FaultingMI,

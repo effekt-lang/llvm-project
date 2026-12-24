@@ -68,6 +68,12 @@ def : Pat<(X86callseq_start timm:$amt1, timm:$amt2),
 
 let SchedRW = [WriteSystem] in {
 
+// The size of the stack arguments of the C call before it (see
+// X86EffektFrames.cpp, which removes it).
+let hasSideEffects = 1 in
+def EFFEKT_CARGS_END : PseudoI<(outs), (ins i64imm:$size),
+                               [(X86effektcargsend timm:$size)]>;
+
 // x86-64 va_start lowering magic.
 let hasSideEffects = 1, mayStore = 1, Defs = [EFLAGS] in {
 def VASTART_SAVE_XMM_REGS : I<0, Pseudo,

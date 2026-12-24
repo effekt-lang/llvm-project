@@ -17,6 +17,19 @@ let TargetPrefix = "x86" in {  // All intrinsics start with "llvm.x86.".
 }
 
 //===----------------------------------------------------------------------===//
+// Effekt: the current stack and its stack pointer, in the registers effektcc
+// keeps them in (see X86EffektFrames.cpp). They are modelled as inaccessible
+// memory, as on AArch64 (see IntrinsicsAArch64.td): reads fold and dead writes
+// go away, ordinary memory is not affected, and no read is reused across an
+// effektcc call that is not a tail call, whose callee may move the stack.
+let TargetPrefix = "x86" in {
+  def int_x86_effekt_get_stack : DefaultAttrsIntrinsic<[llvm_ptr_ty], [], [IntrReadMem, IntrInaccessibleMemOnly]>;
+  def int_x86_effekt_set_stack : DefaultAttrsIntrinsic<[], [llvm_ptr_ty], [IntrWriteMem, IntrInaccessibleMemOnly]>;
+  def int_x86_effekt_get_sp : DefaultAttrsIntrinsic<[llvm_ptr_ty], [], [IntrReadMem, IntrInaccessibleMemOnly]>;
+  def int_x86_effekt_set_sp : DefaultAttrsIntrinsic<[], [llvm_ptr_ty], [IntrWriteMem, IntrInaccessibleMemOnly]>;
+}
+
+//===----------------------------------------------------------------------===//
 // SEH intrinsics for Windows
 let TargetPrefix = "x86" in {
   def int_x86_seh_lsda : Intrinsic<[llvm_ptr_ty], [llvm_ptr_ty], [IntrNoMem]>;

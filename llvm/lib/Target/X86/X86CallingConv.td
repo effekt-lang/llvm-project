@@ -468,8 +468,21 @@ def RetCC_X86_32 : CallingConv<[
   CCDelegateTo<RetCC_X86_32_C>
 ]>;
 
+// effektcc returns in registers only: an effektcc function returns to Effekt
+// code, which saves nothing across calls.
+def RetCC_X86_64_Effekt : CallingConv<[
+  CCIfType<[i1, i8, i16], CCPromoteToType<i32>>,
+  CCIfType<[i32], CCAssignToReg<[EAX, EDX, ECX, ESI, EDI, R8D, R9D, R10D,
+                                 EBX, EBP, R12D, R13D]>>,
+  CCIfType<[i64], CCAssignToReg<[RAX, RDX, RCX, RSI, RDI, R8, R9, R10,
+                                 RBX, RBP, R12, R13]>>,
+  CCDelegateTo<RetCC_X86_64_C>
+]>;
+
 // This is the root return-value convention for the X86-64 backend.
 def RetCC_X86_64 : CallingConv<[
+  CCIfCC<"CallingConv::Effekt", CCDelegateTo<RetCC_X86_64_Effekt>>,
+
   // HiPE uses RetCC_X86_64_HiPE
   CCIfCC<"CallingConv::HiPE", CCDelegateTo<RetCC_X86_64_HiPE>>,
 
@@ -1057,6 +1070,29 @@ def CC_X86_64_Preserve_None : CallingConv<[
   CCDelegateTo<CC_X86_64_C>
 ]>;
 
+// Effekt (see X86EffektFrames.cpp): like preserve_none, but for guaranteed tail
+// calls between functions of any signature. All arguments are passed in
+// registers; lowering rejects an argument that would go on the stack. The
+// registers that C preserves come first. Not used are
+//   - RSP        the stack pointer of the C stack
+//   - R15        the stack pointer of Effekt's stack
+//   - R14        the current stack
+//   - R11        scratch: limit checks, calls and returns
+//   - RAX        the target of an indirect tail call (GR64_TC has no R10)
+def CC_X86_64_Effekt : CallingConv<[
+  CCIfType<[i1, i8, i16], CCPromoteToType<i32>>,
+  CCIfType<[i32], CCAssignToReg<[EBX, EBP, R12D, R13D, EDI, ESI,
+                                 EDX, ECX, R8D, R9D, R10D]>>,
+  CCIfType<[i64], CCAssignToReg<[RBX, RBP, R12, R13, RDI, RSI,
+                                 RDX, RCX, R8, R9, R10]>>,
+  // floating point in all registers that exist everywhere
+  CCIfType<[f32, f64], CCAssignToReg<[XMM0, XMM1, XMM2, XMM3,
+                                      XMM4, XMM5, XMM6, XMM7,
+                                      XMM8, XMM9, XMM10, XMM11,
+                                      XMM12, XMM13, XMM14, XMM15]>>,
+  CCDelegateTo<CC_X86_64_C>
+]>;
+
 //===----------------------------------------------------------------------===//
 // X86 Root Argument Calling Conventions
 //===----------------------------------------------------------------------===//
@@ -1085,6 +1121,7 @@ def CC_X86_32 : CallingConv<[
 
 // This is the root argument convention for the X86-64 backend.
 def CC_X86_64 : CallingConv<[
+  CCIfCC<"CallingConv::Effekt", CCDelegateTo<CC_X86_64_Effekt>>,
   CCIfCC<"CallingConv::GHC", CCDelegateTo<CC_X86_64_GHC>>,
   CCIfCC<"CallingConv::HiPE", CCDelegateTo<CC_X86_64_HiPE>>,
   CCIfCC<"CallingConv::AnyReg", CCDelegateTo<CC_X86_64_AnyReg>>,
