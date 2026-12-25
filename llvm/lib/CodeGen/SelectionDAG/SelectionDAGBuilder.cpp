@@ -6722,6 +6722,27 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
                              TLI.getValueType(DAG.getDataLayout(), I.getType()),
                              getValue(I.getArgOperand(0))));
     return;
+  case Intrinsic::effekt_get_stack:
+  case Intrinsic::effekt_get_sp:
+  case Intrinsic::effekt_set_stack:
+  case Intrinsic::effekt_set_sp: {
+    Register Reg = TLI.getEffektStackRegister(
+        Intrinsic == Intrinsic::effekt_get_sp ||
+        Intrinsic == Intrinsic::effekt_set_sp);
+    if (!Reg)
+      reportFatalUsageError("effektcc: not implemented for this target");
+    if (Intrinsic == Intrinsic::effekt_set_stack ||
+        Intrinsic == Intrinsic::effekt_set_sp) {
+      DAG.setRoot(DAG.getCopyToReg(getRoot(), sdl, Reg,
+                                   getValue(I.getArgOperand(0))));
+      return;
+    }
+    Res = DAG.getCopyFromReg(DAG.getRoot(), sdl, Reg,
+                             TLI.getValueType(DAG.getDataLayout(), I.getType()));
+    PendingLoads.push_back(Res.getValue(1));
+    setValue(&I, Res);
+    return;
+  }
   case Intrinsic::addressofreturnaddress:
     setValue(&I,
              DAG.getNode(ISD::ADDROFRETURNADDR, sdl,

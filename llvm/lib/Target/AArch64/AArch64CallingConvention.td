@@ -538,7 +538,7 @@ let Entry = 1 in
 // Effekt: like preserve_none, but for guaranteed tail calls between functions of
 // any signature. All arguments are passed in registers; lowering rejects an
 // argument that would go on the stack, so no function pops stack arguments.
-// x20 and x21 hold the stack and its stack pointer (see int_aarch64_effekt_*).
+// x20 and x21 hold the stack and its stack pointer (see int_effekt_*).
 def CC_AArch64_Effekt : CallingConv<[
   CCIfType<[i1, i8, i16], CCPromoteToType<i32>>,
   CCIfType<[i32], CCAssignToReg<[W22, W23,

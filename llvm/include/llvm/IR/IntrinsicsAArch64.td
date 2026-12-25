@@ -748,19 +748,6 @@ let TargetPrefix = "aarch64" in {
     : DefaultAttrsIntrinsic<[], [llvm_i64_ty], [IntrWrite<[FPMR]>, IntrWriteOnly]>;
 }
 
-// Effekt: the current stack (x20) and its stack pointer (x21), in registers reserved for them
-// (-reserve-regs-for-regalloc=X20,X21). They are modelled as inaccessible memory, so that reads fold
-// and dead writes go away, while ordinary memory is not affected.
-// An effektcc function may grow and move Effekt's stack in its prologue, which LLVM does not see:
-// every effektcc call that is not a tail call carries a deopt bundle, which clobbers memory (see
-// CallBase::hasClobberingOperandBundles), so no read is reused across it.
-let TargetPrefix = "aarch64" in {
-  def int_aarch64_effekt_get_stack : DefaultAttrsIntrinsic<[llvm_ptr_ty], [], [IntrReadMem, IntrInaccessibleMemOnly]>;
-  def int_aarch64_effekt_set_stack : DefaultAttrsIntrinsic<[], [llvm_ptr_ty], [IntrWriteMem, IntrInaccessibleMemOnly]>;
-  def int_aarch64_effekt_get_sp : DefaultAttrsIntrinsic<[llvm_ptr_ty], [], [IntrReadMem, IntrInaccessibleMemOnly]>;
-  def int_aarch64_effekt_set_sp : DefaultAttrsIntrinsic<[], [llvm_ptr_ty], [IntrWriteMem, IntrInaccessibleMemOnly]>;
-}
-
 // FP environment registers.
 def int_aarch64_get_fpcr : FPENV_Get_Intrinsic;
 def int_aarch64_set_fpcr : FPENV_Set_Intrinsic;

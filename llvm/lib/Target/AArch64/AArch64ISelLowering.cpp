@@ -1628,8 +1628,9 @@ AArch64TargetLowering::AArch64TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::TRUNCATE_USAT_U, VT, Legal);
   }
 
-  // for the Effekt intrinsics, among others
-  setOperationAction(ISD::INTRINSIC_W_CHAIN, MVT::Other, Custom);
+  if (Subtarget->hasSME()) {
+    setOperationAction(ISD::INTRINSIC_W_CHAIN, MVT::Other, Custom);
+  }
 
   // FIXME: Move lowering for more nodes here if those are common between
   // SVE and SME.
@@ -6533,13 +6534,6 @@ SDValue AArch64TargetLowering::LowerINTRINSIC_VOID(SDValue Op,
   switch (IntNo) {
   default:
     return SDValue(); // Don't custom lower most intrinsics.
-  case Intrinsic::aarch64_effekt_set_stack:
-  case Intrinsic::aarch64_effekt_set_sp:
-    return DAG.getCopyToReg(Op.getOperand(0), DL,
-                            IntNo == Intrinsic::aarch64_effekt_set_stack
-                                ? AArch64::X20
-                                : AArch64::X21,
-                            Op.getOperand(2));
   case Intrinsic::aarch64_prefetch: {
     SDValue Chain = Op.getOperand(0);
     SDValue Addr = Op.getOperand(2);
@@ -6598,15 +6592,6 @@ SDValue AArch64TargetLowering::LowerINTRINSIC_W_CHAIN(SDValue Op,
   switch (IntNo) {
   default:
     return SDValue(); // Don't custom lower most intrinsics.
-  case Intrinsic::aarch64_effekt_get_stack:
-  case Intrinsic::aarch64_effekt_get_sp: {
-    SDValue Copy = DAG.getCopyFromReg(
-        Op.getOperand(0), DL,
-        IntNo == Intrinsic::aarch64_effekt_get_stack ? AArch64::X20
-                                                     : AArch64::X21,
-        MVT::i64);
-    return DAG.getMergeValues({Copy, Copy.getValue(1)}, DL);
-  }
   case Intrinsic::aarch64_mops_memset_tag: {
     auto Node = cast<MemIntrinsicSDNode>(Op.getNode());
     SDValue Chain = Node->getChain();
@@ -32719,6 +32704,11 @@ Value *AArch64TargetLowering::getSafeStackPointerLocation(
     return UseTlsOffset(IRB, 0x48);
 
   return TargetLowering::getSafeStackPointerLocation(IRB, Libcalls);
+}
+
+Register
+AArch64TargetLowering::getEffektStackRegister(bool StackPointer) const {
+  return StackPointer ? AArch64::X21 : AArch64::X20;
 }
 
 /// If a physical register, this returns the register that receives the

@@ -679,7 +679,7 @@ MemoryEffects CallBase::getMemoryEffects() const {
     }
     if (isEffektFrameCall()) {
       // The callee may grow and move Effekt's stack, whose registers the
-      // llvm.aarch64.effekt intrinsics model as inaccessible memory.
+      // llvm.effekt intrinsics model as inaccessible memory.
       FnME |= MemoryEffects::inaccessibleMemOnly();
     }
     ME &= FnME;

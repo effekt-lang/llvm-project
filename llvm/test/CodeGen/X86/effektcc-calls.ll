@@ -104,16 +104,16 @@ define effektcc ptr @return_address() {
   ret ptr %a
 }
 
-declare ptr @llvm.x86.effekt.get.stack()
-declare void @llvm.x86.effekt.set.stack(ptr)
+declare ptr @llvm.effekt.get.stack()
+declare void @llvm.effekt.set.stack(ptr)
 define effektcc ptr @stack(ptr %new) {
 ; CHECK-LABEL: stack:
 ; CHECK:       movq %r14, %rax
 ; CHECK-NEXT:  movq %rbx, %r14
 ; CHECK-NEXT:  movq (%r15), %r11
 ; CHECK-NEXT:  jmpq *%r11
-  %old = call ptr @llvm.x86.effekt.get.stack()
-  call void @llvm.x86.effekt.set.stack(ptr %new)
+  %old = call ptr @llvm.effekt.get.stack()
+  call void @llvm.effekt.set.stack(ptr %new)
   ret ptr %old
 }
 

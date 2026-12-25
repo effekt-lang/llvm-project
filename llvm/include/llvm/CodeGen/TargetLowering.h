@@ -2143,6 +2143,12 @@ public:
     return StackPointerRegisterToSaveRestore;
   }
 
+  /// The register that effektcc keeps Effekt's current stack in, or its stack
+  /// pointer, if the target implements effektcc.
+  virtual Register getEffektStackRegister(bool StackPointer) const {
+    return Register();
+  }
+
   /// If a physical register, this returns the register that receives the
   /// exception address on entry to an EH pad.
   virtual Register

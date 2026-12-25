@@ -28232,14 +28232,6 @@ static SDValue LowerINTRINSIC_W_CHAIN(SDValue Op, const X86Subtarget &Subtarget,
   if (!IntrData) {
     switch (IntNo) {
 
-    // Effekt's current stack is in r14, its stack pointer in r15.
-    case Intrinsic::x86_effekt_get_stack:
-      return DAG.getCopyFromReg(Op.getOperand(0), SDLoc(Op), X86::R14,
-                                MVT::i64);
-    case Intrinsic::x86_effekt_set_stack:
-      return DAG.getCopyToReg(Op.getOperand(0), SDLoc(Op), X86::R14,
-                              Op.getOperand(2));
-
     case Intrinsic::swift_async_context_addr: {
       SDLoc dl(Op);
       auto &MF = DAG.getMachineFunction();
@@ -28852,6 +28844,11 @@ SDValue X86TargetLowering::LowerFRAME_TO_ARGS_OFFSET(SDValue Op,
                                                      SelectionDAG &DAG) const {
   const X86RegisterInfo *RegInfo = Subtarget.getRegisterInfo();
   return DAG.getIntPtrConstant(2 * RegInfo->getSlotSize(), SDLoc(Op));
+}
+
+Register
+X86TargetLowering::getEffektStackRegister(bool StackPointer) const {
+  return StackPointer ? X86::R15 : X86::R14;
 }
 
 Register X86TargetLowering::getExceptionPointerRegister(
