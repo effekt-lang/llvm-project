@@ -5163,6 +5163,22 @@ public:
   SDValue annotateStackObjectPointer(SDValue Ptr, SelectionDAG &DAG,
                                      const SDLoc &DL, Align Alignment) const;
 
+  /// The arguments of an effektcc function that do not fit in registers are
+  /// passed in the global effekt_more_arguments of Effekt's runtime, at the
+  /// offsets they would have on the stack: the caller stores them right before
+  /// the call, and the callee loads them at its entry, before it calls anything.
+  /// The effektcc functions on all stacks share it.
+  ///
+  /// In IR they are ordinary arguments, so that constants are propagated and
+  /// unused ones removed, and nothing there refers to the global, so that no pass
+  /// moves another access to it across a call.
+  static constexpr uint64_t EffektMoreArgumentsSize = 64 * 8;
+
+  /// The address of the argument at Offset there.
+  SDValue getEffektMoreArgument(SelectionDAG &DAG, const SDLoc &DL,
+                                uint64_t Offset,
+                                MachinePointerInfo &Info) const;
+
   /// This hook must be implemented to lower outgoing return values, described
   /// by the Outs array, into the specified DAG. The implementation should
   /// return the resulting token chain value.

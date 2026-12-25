@@ -56,6 +56,26 @@ bool TargetLowering::isPositionIndependent() const {
   return getTargetMachine().isPositionIndependent();
 }
 
+SDValue TargetLowering::getEffektMoreArgument(SelectionDAG &DAG,
+                                              const SDLoc &DL, uint64_t Offset,
+                                              MachinePointerInfo &Info) const {
+  Module &M = *DAG.getMachineFunction().getFunction().getParent();
+  auto *Area = cast<GlobalVariable>(M.getOrInsertGlobal(
+      "effekt_more_arguments",
+      ArrayType::get(Type::getInt8Ty(M.getContext()),
+                     EffektMoreArgumentsSize)));
+  if (Area->isDeclaration()) {
+    // defined in Effekt's runtime, which is linked statically
+    Area->setVisibility(GlobalValue::HiddenVisibility);
+    Area->setDSOLocal(true);
+    Area->setAlignment(Align(64));
+  }
+  Info = MachinePointerInfo(Area, Offset);
+  return DAG.getObjectPtrOffset(
+      DL, DAG.getGlobalAddress(Area, DL, getPointerTy(DAG.getDataLayout())),
+      TypeSize::getFixed(Offset));
+}
+
 /// Check whether a given call node is in tail position within its function. If
 /// so, it sets Chain to the input chain of the tail call.
 bool TargetLowering::isInTailCallPosition(SelectionDAG &DAG, SDNode *Node,

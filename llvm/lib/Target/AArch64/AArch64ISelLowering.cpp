@@ -9119,9 +9119,10 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
     assert(!Res && "Call operand has unhandled type");
     (void)Res;
   }
-  if (CallConv == CallingConv::Effekt && CCInfo.getStackSize() != 0)
-    reportFatalUsageError("effektcc: the arguments of " + MF.getName() +
-                          " do not fit in registers");
+  const bool IsEffekt = CallConv == CallingConv::Effekt;
+  if (IsEffekt && CCInfo.getStackSize() > EffektMoreArgumentsSize)
+    reportFatalUsageError("effektcc: too many arguments of " + MF.getName());
+  SmallVector<SDValue, 8> EffektLoads;
 
   SMEAttrs Attrs = FuncInfo->getSMEFnAttrs();
   bool IsLocallyStreaming =
@@ -9263,6 +9264,11 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
         FIN = DAG.getNode(ISD::ADD, DL, MVT::i64, Val,
                           DAG.getConstant(ObjOffset, DL, MVT::i64));
         PtrInfo = MachinePointerInfo::getUnknownStack(MF);
+      } else if (IsEffekt) {
+        if (VA.getLocInfo() == CCValAssign::Indirect)
+          reportFatalUsageError("effektcc: an argument of " + MF.getName() +
+                                " cannot be passed in memory");
+        FIN = getEffektMoreArgument(DAG, DL, ArgOffset + BEAlign, PtrInfo);
       } else {
         int FI = MFI.CreateFixedObject(ArgSize, ArgOffset + BEAlign, true);
 
@@ -9301,6 +9307,8 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
 
       ArgValue = DAG.getExtLoad(ExtType, DL, VA.getLocVT(), Chain, FIN, PtrInfo,
                                 MemVT);
+      if (IsEffekt)
+        EffektLoads.push_back(ArgValue.getValue(1));
     }
 
     if (VA.getLocInfo() == CCValAssign::Indirect) {
@@ -9354,6 +9362,9 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
     }
   }
   assert((ArgLocs.size() + ExtraArgLocs) == Ins.size());
+  // before the arguments of any call are stored
+  if (!EffektLoads.empty())
+    Chain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, EffektLoads);
 
   if (Attrs.hasStreamingCompatibleInterface()) {
     SDValue EntryPStateSM =
@@ -9451,7 +9462,7 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
     }
   }
 
-  unsigned StackArgSize = CCInfo.getStackSize();
+  unsigned StackArgSize = IsEffekt ? 0 : CCInfo.getStackSize();
   bool TailCallOpt = MF.getTarget().Options.GuaranteedTailCallOpt;
   if (DoesCalleeRestoreStack(CallConv, TailCallOpt)) {
     // This is a non-standard ABI so by fiat I say we're allowed to make full
@@ -9794,8 +9805,9 @@ static void analyzeCallOperands(const AArch64TargetLowering &TLI,
     assert(!Res && "Call operand has unhandled type");
     (void)Res;
   }
-  if (CalleeCC == CallingConv::Effekt && CCInfo.getStackSize() != 0)
-    reportFatalUsageError("effektcc: the arguments of a call do not fit in registers");
+  if (CalleeCC == CallingConv::Effekt &&
+      CCInfo.getStackSize() > TargetLowering::EffektMoreArgumentsSize)
+    reportFatalUsageError("effektcc: too many arguments of a call");
 }
 
 static SMECallAttrs
@@ -10303,6 +10315,9 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
 
   // Get a count of how many bytes are to be pushed on the stack.
   unsigned NumBytes = CCInfo.getStackSize();
+  if (CallConv == CallingConv::Effekt)
+    // They are not on the stack (see getEffektMoreArgument).
+    NumBytes = 0;
 
   if (IsSibCall) {
     // Since we're not changing the ABI to make this a tail call, the memory
@@ -10674,7 +10689,12 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
       unsigned LocMemOffset = VA.getLocMemOffset();
       int32_t Offset = LocMemOffset + BEAlign;
 
-      if (IsTailCall) {
+      if (CallConv == CallingConv::Effekt) {
+        if (VA.getLocInfo() == CCValAssign::Indirect || Flags.isByVal())
+          reportFatalUsageError("effektcc: an argument of a call in " +
+                                MF.getName() + " cannot be passed in memory");
+        DstAddr = getEffektMoreArgument(DAG, DL, Offset, DstInfo);
+      } else if (IsTailCall) {
         // When the frame pointer is perfectly aligned for the tail call and the
         // same stack argument is passed down intact, we can reuse it.
         if (!FPDiff && !shouldLowerTailCallStackArg(MF, VA, Arg, Flags, Offset))

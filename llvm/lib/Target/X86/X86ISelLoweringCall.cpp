@@ -1335,37 +1335,6 @@ bool X86TargetLowering::mayBeEmittedAsTailCall(const CallInst *CI) const {
   return true;
 }
 
-// The arguments of an effektcc function that do not fit in registers are passed
-// in the global effekt_more_arguments, at the offsets they would have on the
-// stack: the caller stores them right before the call, and the callee loads them
-// at its entry, before it calls anything. The effektcc functions on all stacks
-// share it.
-//
-// In IR they are ordinary arguments, so that constants are propagated and unused
-// ones removed, and nothing there refers to the global, so that no pass moves
-// another access to it across a call.
-static constexpr uint64_t EffektMoreArgumentsSize = 64 * 8;
-
-static SDValue getEffektMoreArgument(SelectionDAG &DAG, const SDLoc &DL,
-                                     const CCValAssign &VA,
-                                     MachinePointerInfo &Info) {
-  MachineFunction &MF = DAG.getMachineFunction();
-  Module &M = *MF.getFunction().getParent();
-  auto *Area = cast<GlobalVariable>(M.getOrInsertGlobal(
-      "effekt_more_arguments",
-      ArrayType::get(Type::getInt8Ty(M.getContext()),
-                     EffektMoreArgumentsSize)));
-  if (Area->isDeclaration()) {
-    // defined in Effekt's runtime, which is linked statically
-    Area->setVisibility(GlobalValue::HiddenVisibility);
-    Area->setDSOLocal(true);
-  }
-  Info = MachinePointerInfo(Area, VA.getLocMemOffset());
-  return DAG.getGlobalAddress(
-      Area, DL, DAG.getTargetLoweringInfo().getPointerTy(DAG.getDataLayout()),
-      VA.getLocMemOffset());
-}
-
 SDValue
 X86TargetLowering::LowerMemArgument(SDValue Chain, CallingConv::ID CallConv,
                                     const SmallVectorImpl<ISD::InputArg> &Ins,
@@ -1895,7 +1864,8 @@ SDValue X86TargetLowering::LowerFormalArguments(
         reportFatalUsageError("effektcc: an argument of " + MF.getName() +
                               " cannot be passed in memory");
       MachinePointerInfo Info;
-      SDValue Address = getEffektMoreArgument(DAG, dl, VA, Info);
+      SDValue Address =
+          getEffektMoreArgument(DAG, dl, VA.getLocMemOffset(), Info);
       ArgValue = DAG.getLoad(VA.getValVT(), dl, Chain, Address, Info, Align(8));
       EffektLoads.push_back(ArgValue.getValue(1));
     } else {
@@ -2517,7 +2487,8 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
         reportFatalUsageError("effektcc: an argument of a call in " +
                               MF.getName() + " cannot be passed in memory");
       MachinePointerInfo Info;
-      SDValue Address = getEffektMoreArgument(DAG, dl, VA, Info);
+      SDValue Address =
+          getEffektMoreArgument(DAG, dl, VA.getLocMemOffset(), Info);
       MemOpChains.push_back(
           DAG.getStore(Chain, dl, Arg, Address, Info, Align(8)));
     } else if (!IsSibcall && (!isTailCall || (isByVal && !IsMustTail))) {
