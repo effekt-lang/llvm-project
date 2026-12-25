@@ -859,7 +859,7 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
       Jump.setOpcode(CallOpcode == X86::CALL64r ? X86::JMP64r : X86::JMP_4);
       Jump.addOperand(CallTargetMCOp);
       EmitAndCountInstruction(Jump);
-      return emitEffektFrameDescriptor(MI, Ret);
+      return EffektRoutines.emitDescriptor(*OutStreamer, MI, Ret);
     }
 
     // Emit call
@@ -878,38 +878,13 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
   SM.recordStatepoint(*MILabel, MI);
 }
 
-// After a call between effektcc functions, which is a jump: the offsets from the
-// return address to the sharer and the eraser of the frame, then the label of
-// the return address, as on AArch64.
-void X86AsmPrinter::emitEffektFrameDescriptor(const MachineInstr &MI,
-                                              MCSymbol *Ret) {
-  std::vector<uint64_t> Layout;
-  for (uint32_t Entry : effektFrameDescriptor(MI))
-    if (Entry != 0)
-      Layout.push_back(Entry);
-  Layout.push_back(MF->getFrameInfo().getStackSize());
-  auto [It, Inserted] = EffektFrameRoutines.try_emplace(Layout);
-  if (Inserted)
-    It->second = {OutContext.createTempSymbol("effekt_sharer"),
-                  OutContext.createTempSymbol("effekt_eraser")};
-  for (MCSymbol *Routine : {It->second.first, It->second.second})
-    OutStreamer->emitValue(
-        MCBinaryExpr::createSub(MCSymbolRefExpr::create(Routine, OutContext),
-                                MCSymbolRefExpr::create(Ret, OutContext),
-                                OutContext),
-        8);
-  OutStreamer->emitLabel(Ret);
-}
-
 // The sharer (or eraser) of a frame on Effekt's stack, with the C calling
 // convention: it receives the start of the frame, shares (or erases) the
-// values the layout lists, and tail calls the sharer (or eraser) of the next
-// frame, found from its return address. The one at the bottom of a stack
+// values the entries stand for, and tail calls the sharer (or eraser) of the
+// next frame, found from its return address. The one at the bottom of a stack
 // returns.
-void X86AsmPrinter::emitEffektFrameRoutine(ArrayRef<uint64_t> Layout,
-                                           bool Share) {
-  ArrayRef<uint64_t> Entries = Layout.drop_back();
-  uint64_t Size = Layout.back();
+void X86AsmPrinter::emitEffektFrameRoutine(ArrayRef<uint64_t> Entries,
+                                           uint64_t Size, bool Share) {
   if (!isInt<32>(Size + 8))
     report_fatal_error("effektcc: a frame of 2 GiB or more");
   auto Emit = [&](const MCInst &Inst) {

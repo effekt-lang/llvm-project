@@ -345,13 +345,6 @@ FunctionPass *createX86InsertX87WaitLegacyPass();
 
 /// Puts the frames of effektcc functions on Effekt's stack.
 FunctionPass *createX86EffektFramesPass();
-/// A call between effektcc functions: a statepoint (from a call that returns to
-/// a frame) to an effektcc function.
-bool isEffektStatepoint(const MachineInstr &MI);
-/// The entries of the frame descriptor of an effekt statepoint, after prologue
-/// and epilogue insertion: per pair of deopt operands, the offset of a value in
-/// the frame and its kind, as (offset << 2) | kind.
-SmallVector<uint32_t, 8> effektFrameDescriptor(const MachineInstr &MI);
 
 /// This pass optimizes arithmetic based on knowledge that is only used by
 /// a reduction sequence and is therefore safe to reassociate in interesting

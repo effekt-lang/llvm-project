@@ -52,14 +52,12 @@
 #include "X86InstrBuilder.h"
 #include "X86InstrInfo.h"
 #include "X86Subtarget.h"
-#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/CodeGen/EffektFrames.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
-#include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
-#include "llvm/CodeGen/StackMaps.h"
 #include "llvm/IR/CallingConv.h"
 
 using namespace llvm;
@@ -95,9 +93,6 @@ private:
 };
 char X86EffektFrames::ID = 0;
 
-// The offset of the limit in a StackValue {rc, sp, limit, prompt, rest}.
-constexpr unsigned LimitOffset = 16;
-
 // What the calls in a function need below its frame: the slot for their return
 // address, and the frame of Effekt's runtime function effekt_try, 16 bytes with
 // the slot in it, which checks no limit.
@@ -105,16 +100,6 @@ constexpr unsigned ReturnAddresses = 24;
 
 bool isCCall(const MachineInstr &MI) {
   return MI.isCall() && !MI.isReturn() && !isEffektStatepoint(MI);
-}
-
-// The registers live right before Start.
-void liveBefore(LivePhysRegs &Live, MachineInstr &Start) {
-  Live.addLiveOuts(*Start.getParent());
-  for (MachineInstr &MI : llvm::reverse(*Start.getParent())) {
-    Live.stepBackward(MI);
-    if (&MI == &Start)
-      break;
-  }
 }
 
 } // namespace
@@ -237,29 +222,19 @@ void X86EffektFrames::insertLimitCheck(MachineFunction &MF, MachineInstr &Start,
   const MachineRegisterInfo &MRI = MF.getRegInfo();
   MachineBasicBlock &MBB = *Start.getParent();
   LivePhysRegs Live(*TRI);
-  liveBefore(Live, Start);
-  if (!Live.available(MRI, X86::EFLAGS))
-    report_fatal_error("effektcc: the flags are live where Effekt's stack "
-                       "limit is checked in " + MF.getName());
+  addEffektLiveBefore(Live, Start);
   if (!isInt<32>(Size))
     report_fatal_error("effektcc: a frame of 2 GiB or more in " + MF.getName());
 
-  MachineBasicBlock *Rest = MF.CreateMachineBasicBlock(MBB.getBasicBlock());
-  MF.insert(std::next(MBB.getIterator()), Rest);
-  Rest->splice(Rest->end(), &MBB, Start.getIterator(), MBB.end());
-  Rest->transferSuccessorsAndUpdatePHIs(&MBB);
-  MachineBasicBlock *Grow = MF.CreateMachineBasicBlock(MBB.getBasicBlock());
-  MF.push_back(Grow);
+  auto [Rest, Grow] = splitForEffektLimitCheck(Start);
 
   // lea r11, [r15 - Size]; cmp r11, [r14 + 16]; jb Grow
   addRegOffset(BuildMI(&MBB, DL, TII->get(X86::LEA64r), X86::R11),
                X86::R15, false, -int(Size));
   addRegOffset(
       BuildMI(&MBB, DL, TII->get(X86::CMP64rm)).addReg(X86::R11), X86::R14,
-      false, LimitOffset);
+      false, EffektStackLimitOffset);
   BuildMI(&MBB, DL, TII->get(X86::JCC_1)).addMBB(Grow).addImm(X86::COND_B);
-  MBB.addSuccessor(Rest);
-  MBB.addSuccessor(Grow);
 
   // The live registers that C does not preserve, with instructions that save
   // and restore all of them that is live.
@@ -332,63 +307,8 @@ void X86EffektFrames::insertLimitCheck(MachineFunction &MF, MachineInstr &Start,
     addRegOffset(BuildMI(Grow, DL, TII->get(X86::LEA64r), X86::RSP), X86::RSP,
                  false, SaveArea);
   BuildMI(Grow, DL, TII->get(X86::JMP_1)).addMBB(Rest);
-  Grow->addSuccessor(Rest);
 
   fullyRecomputeLiveIns({Grow, Rest});
-}
-
-bool llvm::isEffektStatepoint(const MachineInstr &MI) {
-  return MI.getOpcode() == TargetOpcode::STATEPOINT &&
-         StatepointOpers(&MI).getCallingConv() == CallingConv::Effekt;
-}
-
-// The same as on AArch64 (see AArch64EffektFrames.cpp).
-SmallVector<uint32_t, 8> llvm::effektFrameDescriptor(const MachineInstr &MI) {
-  StatepointOpers SOpers(&MI);
-  unsigned I = SOpers.getNumDeoptArgsIdx();
-  uint64_t NumDeopt = MI.getOperand(I).getImm();
-  ++I;
-  if (NumDeopt % 2 != 0)
-    report_fatal_error("effektcc: deopt operands come in pairs");
-
-  // the next location: a constant, or an offset in the frame, which is direct
-  // (a slot) or indirect (a spilled value)
-  auto Next = [&](bool &IsConstant) -> int64_t {
-    const MachineOperand &Kind = MI.getOperand(I);
-    if (!Kind.isImm())
-      report_fatal_error("effektcc: a value of a frame is not on the stack");
-    switch (Kind.getImm()) {
-    case StackMaps::ConstantOp:
-      IsConstant = true;
-      I += 2;
-      return MI.getOperand(I - 1).getImm();
-    case StackMaps::DirectMemRefOp:
-      IsConstant = false;
-      I += 3;
-      return MI.getOperand(I - 1).getImm();
-    case StackMaps::IndirectMemRefOp:
-      IsConstant = false;
-      I += 4;
-      return MI.getOperand(I - 1).getImm();
-    default:
-      report_fatal_error("effektcc: unexpected deopt operand");
-    }
-  };
-
-  SmallVector<uint32_t, 8> Entries;
-  for (uint64_t Pair = 0; Pair < NumDeopt / 2; ++Pair) {
-    bool IsConstant;
-    int64_t Kind = Next(IsConstant);
-    if (!IsConstant)
-      report_fatal_error(
-          "effektcc: the kind of a deopt operand is not a constant");
-    int64_t Offset = Next(IsConstant);
-    // a constant value is null: nothing to share or erase
-    Entries.push_back(IsConstant ? 0
-                                 : uint32_t(((Offset + (Kind >> 2)) << 2) |
-                                            (Kind & 3)));
-  }
-  return Entries;
 }
 
 INITIALIZE_PASS(X86EffektFrames, DEBUG_TYPE,
@@ -404,49 +324,8 @@ bool X86EffektFrames::runOnMachineFunction(MachineFunction &MF) {
 
   replaceStackPointer(MF);
 
-  // the first instruction of each block with a prologue; nothing before the
-  // prologue moves the stack pointer
-  SmallVector<MachineInstr *, 2> Prologues;
-  for (MachineBasicBlock &MBB : MF)
-    for (MachineInstr &MI : MBB)
-      if (MI.getFlag(MachineInstr::FrameSetup) && !MI.isCFIInstruction()) {
-        Prologues.push_back(&MBB.front());
-        break;
-      }
-
-  for (MachineBasicBlock &MBB : MF)
-    for (MachineInstr &MI : llvm::make_early_inc_range(MBB))
-      if (MI.isCFIInstruction()) {
-        if (llvm::is_contained(Prologues, &MI))
-          *llvm::find(Prologues, &MI) = &*std::next(MI.getIterator());
-        MI.eraseFromParent();
-      }
-
-  // The checks: before each prologue, and before each call that no check
-  // dominates. Outside the frame, r15 is where it was at entry, so a check
-  // covers the calls it dominates.
-  SmallVector<std::pair<MachineInstr *, uint64_t>, 4> Checks;
-  bool HasCalls = false;
-  for (MachineBasicBlock &MBB : MF)
-    for (MachineInstr &MI : MBB)
-      HasCalls |= isEffektStatepoint(MI);
-  uint64_t FrameSize = MF.getFrameInfo().getStackSize();
-  uint64_t Below = HasCalls ? ReturnAddresses : 0;
-  if (FrameSize > 0)
-    for (MachineInstr *Start : Prologues)
-      Checks.push_back({Start, FrameSize + Below});
-  if (HasCalls) {
-    MachineDominatorTree MDT(MF);
-    for (MachineBasicBlock *MBB :
-         ReversePostOrderTraversal<MachineFunction *>(&MF))
-      for (MachineInstr &MI : *MBB)
-        if (isEffektStatepoint(MI) && llvm::none_of(Checks, [&](auto &Check) {
-              return MDT.dominates(Check.first, &MI);
-            }))
-          Checks.push_back({&MI, Below});
-  }
-
-  for (auto &[Start, Size] : Checks)
+  for (auto [Start, Size] :
+       prepareEffektLimitChecks(MF, ReturnAddresses, X86::EFLAGS))
     insertLimitCheck(MF, *Start, Size);
 
   // Returns: mov r11, [r15]; jmp r11

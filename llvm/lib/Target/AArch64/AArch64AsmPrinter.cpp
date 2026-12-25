@@ -35,6 +35,7 @@
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/CodeGen/EffektFrames.h"
 #include "llvm/CodeGen/FaultMaps.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -352,13 +353,10 @@ private:
   void PrintDebugValueComment(const MachineInstr *MI, raw_ostream &OS);
 
   void emitFunctionBodyEnd() override;
-  /// The sharer and eraser of each frame layout of the current function that
-  /// an effekt statepoint returns to, by layout: the entries of
-  /// effektFrameDescriptor, then the frame size.
-  std::map<std::vector<uint64_t>, std::pair<MCSymbol *, MCSymbol *>>
-      EffektFrameRoutines;
-  void emitEffektFrameRoutine(MCSymbol *Symbol, ArrayRef<uint64_t> Layout,
-                              bool Share);
+  /// The sharers and erasers of the current function's frames on Effekt's stack.
+  EffektFrameRoutines EffektRoutines;
+  void emitEffektFrameRoutine(MCSymbol *Symbol, ArrayRef<uint64_t> Entries,
+                              uint64_t Size, bool Share);
   void emitGlobalAlias(const Module &M, const GlobalAlias &GA) override;
 
   MCSymbol *GetCPISymbol(unsigned CPID) const override;
@@ -1159,23 +1157,20 @@ void AArch64AsmPrinter::emitLOHs() {
 void AArch64AsmPrinter::emitFunctionBodyEnd() {
   if (!AArch64FI->getLOHRelated().empty())
     emitLOHs();
-  for (auto &[Layout, Routines] : EffektFrameRoutines) {
-    emitEffektFrameRoutine(Routines.first, Layout, /*Share=*/true);
-    emitEffektFrameRoutine(Routines.second, Layout, /*Share=*/false);
-  }
-  EffektFrameRoutines.clear();
+  EffektRoutines.emitRoutines([&](MCSymbol *Symbol, ArrayRef<uint64_t> Entries,
+                                  uint64_t Size, bool Share) {
+    emitEffektFrameRoutine(Symbol, Entries, Size, Share);
+  });
 }
 
 // The sharer (or eraser) of a frame on Effekt's stack, with the C calling
 // convention: it receives the start of the frame, shares (or erases) the
-// values the layout lists, and tail calls the sharer (or eraser) of the next
-// frame, named right before its return address. The one at the bottom of a
+// values the entries stand for, and tail calls the sharer (or eraser) of the
+// next frame, named right before its return address. The one at the bottom of a
 // stack returns.
 void AArch64AsmPrinter::emitEffektFrameRoutine(MCSymbol *Symbol,
-                                               ArrayRef<uint64_t> Layout,
-                                               bool Share) {
-  ArrayRef<uint64_t> Entries = Layout.drop_back();
-  uint64_t Size = Layout.back();
+                                               ArrayRef<uint64_t> Entries,
+                                               uint64_t Size, bool Share) {
   OutStreamer->emitCodeAlignment(Align(4), getSubtargetInfo());
   OutStreamer->emitLabel(Symbol);
   bool Calls = !Entries.empty();
@@ -1974,28 +1969,8 @@ void AArch64AsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
       EmitToStreamer(OutStreamer, MCInstBuilder(AArch64::B).addOperand(Dest));
     }
     // Right before the return point, the offsets from it to the sharer and
-    // the eraser of the frame it returns to (as Effekt's prefix data). The
-    // frame is the caller's frame on Effekt's stack; a caller of another
-    // convention has its frame on the native stack.
-    std::vector<uint64_t> Layout;
-    for (uint32_t Entry : effektFrameDescriptor(MI))
-      if (Entry != 0)
-        Layout.push_back(Entry);
-    const MachineFunction &MF = *MI.getMF();
-    Layout.push_back(MF.getFunction().getCallingConv() == CallingConv::Effekt
-                         ? MF.getFrameInfo().getStackSize()
-                         : 0);
-    auto [It, Inserted] = EffektFrameRoutines.try_emplace(Layout);
-    if (Inserted)
-      It->second = {OutContext.createTempSymbol("effekt_sharer"),
-                    OutContext.createTempSymbol("effekt_eraser")};
-    for (MCSymbol *Routine : {It->second.first, It->second.second})
-      OutStreamer.emitValue(
-          MCBinaryExpr::createSub(MCSymbolRefExpr::create(Routine, OutContext),
-                                  MCSymbolRefExpr::create(Ret, OutContext),
-                                  OutContext),
-          8);
-    OutStreamer.emitLabel(Ret);
+    // the eraser of the frame it returns to (as Effekt's prefix data).
+    EffektRoutines.emitDescriptor(OutStreamer, MI, Ret);
     return;
   }
   if (unsigned PatchBytes = SOpers.getNumPatchBytes()) {

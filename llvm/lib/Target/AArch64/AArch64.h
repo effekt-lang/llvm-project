@@ -49,13 +49,6 @@ FunctionPass *createAArch64RedundantCopyEliminationPass();
 FunctionPass *createAArch64RedundantCondBranchPass();
 FunctionPass *createAArch64EffektFramesPass();
 
-/// A call between effektcc functions that carries a frame descriptor: a
-/// statepoint (from a call with a "deopt" bundle) to an effektcc function.
-bool isEffektStatepoint(const MachineInstr &MI);
-/// The entries of the frame descriptor of an effekt statepoint, after prologue
-/// and epilogue insertion: per pair of deopt operands, the offset of a value in
-/// the frame and its kind, as (offset << 2) | kind.
-SmallVector<uint32_t, 8> effektFrameDescriptor(const MachineInstr &MI);
 /// The size of an effekt statepoint: its call sequence, and the offsets of the
 /// sharer and eraser of the frame it returns to.
 unsigned effektStatepointSize(const MachineInstr &MI);
