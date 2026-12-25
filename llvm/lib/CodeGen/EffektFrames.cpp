@@ -31,7 +31,7 @@ bool llvm::isEffektStatepoint(const MachineInstr &MI) {
 // and epilogue insertion: per pair of deopt operands, the offset of a value in
 // the frame and its kind, as (offset << 2) | kind. Values that are null are
 // left out: there is nothing to share or erase.
-static std::vector<uint64_t> frameDescriptor(const MachineInstr &MI) {
+static std::vector<uint64_t> frameDescriptor(const MachineInstr &MI, int Slot) {
   StatepointOpers SOpers(&MI);
   unsigned I = SOpers.getNumDeoptArgsIdx();
   uint64_t NumDeopt = MI.getOperand(I).getImm();
@@ -72,7 +72,8 @@ static std::vector<uint64_t> frameDescriptor(const MachineInstr &MI) {
           "effektcc: the kind of a deopt operand is not a constant");
     int64_t Offset = Next(IsConstant);
     if (!IsConstant)
-      Entries.push_back(uint32_t(((Offset + (Kind >> 2)) << 2) | (Kind & 3)));
+      Entries.push_back(
+          uint32_t(((Offset - Slot + (Kind >> 2)) << 2) | (Kind & 3)));
   }
   return Entries;
 }
@@ -154,16 +155,11 @@ llvm::splitForEffektLimitCheck(MachineInstr &Start) {
 }
 
 void EffektFrameRoutines::emitDescriptor(MCStreamer &OS, const MachineInstr &MI,
-                                         MCSymbol *Ret) {
+                                         MCSymbol *Ret, bool SlotInFrame) {
   MCContext &Context = OS.getContext();
-  // The frame is the caller's frame on Effekt's stack; a caller of another
-  // convention has its frame on the native stack.
-  const MachineFunction &MF = *MI.getMF();
-  uint64_t FrameSize = MF.getFunction().getCallingConv() == CallingConv::Effekt
-                           ? MF.getFrameInfo().getStackSize()
-                           : 0;
-  Layout L = frameDescriptor(MI);
-  L.push_back(FrameSize);
+  const int Slot = SlotInFrame ? 8 : 0;
+  Layout L = frameDescriptor(MI, Slot);
+  L.push_back(MI.getMF()->getFrameInfo().getStackSize() - Slot);
   auto [It, Inserted] = Routines.try_emplace(std::move(L));
   if (Inserted)
     It->second = {Context.createTempSymbol("effekt_sharer"),

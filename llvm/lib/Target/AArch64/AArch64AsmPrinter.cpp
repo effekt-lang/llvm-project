@@ -1981,18 +1981,17 @@ void AArch64AsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
                                         const MachineInstr &MI) {
   StatepointOpers SOpers(&MI);
   if (isEffektStatepoint(MI)) {
-    // adr x16, Lret; str x16, [x21, #-8]!; b target (or br xN);
+    // adr x16, Lret; str x16, [x21]; b target (or br xN);
     // the frame descriptor; Lret:
     MCSymbol *Ret = OutContext.createTempSymbol();
     EmitToStreamer(OutStreamer,
                    MCInstBuilder(AArch64::ADR)
                        .addReg(AArch64::X16)
                        .addExpr(MCSymbolRefExpr::create(Ret, OutContext)));
-    EmitToStreamer(OutStreamer, MCInstBuilder(AArch64::STRXpre)
-                                    .addReg(AArch64::X21)
+    EmitToStreamer(OutStreamer, MCInstBuilder(AArch64::STRXui)
                                     .addReg(AArch64::X16)
                                     .addReg(AArch64::X21)
-                                    .addImm(-8));
+                                    .addImm(0));
     const MachineOperand &Target = SOpers.getCallTarget();
     if (Target.isReg()) {
       EmitToStreamer(OutStreamer,
@@ -2004,7 +2003,7 @@ void AArch64AsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
     }
     // Right before the return point, the offsets from it to the sharer and
     // the eraser of the frame it returns to (as Effekt's prefix data).
-    EffektRoutines.emitDescriptor(OutStreamer, MI, Ret);
+    EffektRoutines.emitDescriptor(OutStreamer, MI, Ret, /*SlotInFrame=*/true);
     return;
   }
   if (unsigned PatchBytes = SOpers.getNumPatchBytes()) {
@@ -3707,17 +3706,16 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case AArch64::EFFEKT_CALL: {
-    // adr x16, Lret; str x16, [x21, #-8]!; b target (or br xN); Lret:
+    // adr x16, Lret; str x16, [x21]; b target (or br xN); Lret:
     MCSymbol *Ret = OutContext.createTempSymbol();
     EmitToStreamer(*OutStreamer,
                    MCInstBuilder(AArch64::ADR)
                        .addReg(AArch64::X16)
                        .addExpr(MCSymbolRefExpr::create(Ret, OutContext)));
-    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::STRXpre)
-                                     .addReg(AArch64::X21)
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::STRXui)
                                      .addReg(AArch64::X16)
                                      .addReg(AArch64::X21)
-                                     .addImm(-8));
+                                     .addImm(0));
     const MachineOperand &Target = MI->getOperand(0);
     if (Target.isReg()) {
       EmitToStreamer(*OutStreamer,
@@ -3731,12 +3729,11 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
     return;
   }
   case AArch64::EFFEKT_RET: {
-    // ldr x16, [x21], #8; br x16
-    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::LDRXpost)
-                                     .addReg(AArch64::X21)
+    // ldr x16, [x21]; br x16
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::LDRXui)
                                      .addReg(AArch64::X16)
                                      .addReg(AArch64::X21)
-                                     .addImm(8));
+                                     .addImm(0));
     EmitToStreamer(*OutStreamer,
                    MCInstBuilder(AArch64::BR).addReg(AArch64::X16));
     return;

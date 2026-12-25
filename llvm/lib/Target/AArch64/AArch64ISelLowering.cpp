@@ -10315,9 +10315,15 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
 
   // Get a count of how many bytes are to be pushed on the stack.
   unsigned NumBytes = CCInfo.getStackSize();
-  if (CallConv == CallingConv::Effekt)
-    // They are not on the stack (see getEffektMoreArgument).
-    NumBytes = 0;
+  if (CallConv == CallingConv::Effekt) {
+    if (MF.getFunction().getCallingConv() != CallingConv::Effekt)
+      reportFatalUsageError("effektcc: a call from a function of another "
+                            "calling convention (it cannot switch stacks): " +
+                            MF.getName());
+    // They are not on the stack (see getEffektMoreArgument), but a call that
+    // returns needs a slot for its return address at the low end of the frame.
+    NumBytes = IsTailCall ? 0 : 8;
+  }
 
   if (IsSibCall) {
     // Since we're not changing the ABI to make this a tail call, the memory
@@ -10341,7 +10347,7 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
   // room after the call. The call sequence itself reserves nothing.
   uint64_t EffektCArgBytes = 0;
   if (MF.getFunction().getCallingConv() == CallingConv::Effekt &&
-      NumBytes != 0 && !IsSibCall) {
+      CallConv != CallingConv::Effekt && NumBytes != 0 && !IsSibCall) {
     if (IsTailCall)
       reportFatalUsageError("effektcc: a tail call from an effektcc function "
                             "passes arguments on the stack: " + MF.getName());
@@ -13650,7 +13656,7 @@ SDValue AArch64TargetLowering::LowerADDROFRETURNADDR(SDValue Op,
                                                      SelectionDAG &DAG) const {
   MachineFunction &MF = DAG.getMachineFunction();
   if (MF.getFunction().getCallingConv() == CallingConv::Effekt) {
-    // the caller pushed the return address where x21 points at entry
+    // x21 points to the return address at entry
     int FI = MF.getFrameInfo().CreateFixedObject(8, 0, /*IsImmutable=*/true);
     return DAG.getFrameIndex(FI, Op.getValueType());
   }

@@ -70,7 +70,10 @@ class EffektFrameRoutines {
 public:
   /// Emits what precedes the return address of a call: the offsets from it to
   /// the sharer and to the eraser of the frame, then its label, Ret.
-  void emitDescriptor(MCStreamer &OS, const MachineInstr &MI, MCSymbol *Ret);
+  /// SlotInFrame: whether LLVM's frame has the slot for the return address, at
+  /// its low end; for the sharers, the frame starts after it.
+  void emitDescriptor(MCStreamer &OS, const MachineInstr &MI, MCSymbol *Ret,
+                      bool SlotInFrame);
 
   /// Calls Emit for each sharer and eraser, at the end of the function, and
   /// forgets them. An entry stands for a value in the frame, as

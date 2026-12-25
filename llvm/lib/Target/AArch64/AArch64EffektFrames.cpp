@@ -11,9 +11,10 @@
 // may use) is at offset 16. The native stack pointer is left alone, for the C
 // functions they call.
 //
-// A frame is laid out as in Effekt: a call (EFFEKT_CALL) pushes the return
-// address right below the caller's frame, which holds what the caller needs
-// after the call; the callee returns by popping it (EFFEKT_RET).
+// A frame is laid out as in Effekt: it holds what the function needs after a
+// call and, at its low end, a slot for the return address, if the function
+// calls others. A call (EFFEKT_CALL) stores it there and jumps, and the callee
+// returns by jumping to it (EFFEKT_RET). Neither of them moves x21.
 //
 // A call with a "deopt" bundle becomes a statepoint, which records where its
 // deopt operands are in the frame. Effekt passes them in pairs: a constant
@@ -31,12 +32,12 @@
 //    the native stack for the stack arguments of a C call and free it,
 //  - removes CFI, which would describe the native stack,
 //  - checks the limit before each prologue, for the frame and the return
-//    addresses that the calls in it push (two words, see below), and before
-//    each call that no check dominates, for them. If they do not fit, it saves the
-//    registers live there that C does not preserve on the native stack, calls
-//    the C function effektGrowStack(stack, stack pointer, size), which moves
-//    the stack, takes the new x20 and x21 from its result and restores them.
-//    x16 and x17 are reserved in effektcc functions.
+//    addresses that the calls in it need, and before
+//    each call that no check dominates, for them. If they do not fit, it saves
+//    the registers live there that C does not preserve on the native stack,
+//    calls the C function effektGrowStack(stack, stack pointer, size), which
+//    moves the stack, takes the new x20 and x21 from its result and restores
+//    them. x16 and x17 are reserved in effektcc functions.
 //
 //===----------------------------------------------------------------------===//
 
@@ -296,9 +297,10 @@ bool AArch64EffektFrames::runOnMachineFunction(MachineFunction &MF) {
         report_fatal_error("effektcc: a call without a frame descriptor in " +
                            MF.getName());
 
-  // a call pushes its return address; a call of Effekt's runtime function
-  // effekt_try also pushes the return address of the frame of an abortive reset
-  constexpr uint64_t ReturnAddresses = 16;
+  // the frame has a slot for the return address of the calls in it; Effekt's
+  // runtime function effekt_try pushes one more, for the frame of an abortive
+  // reset
+  constexpr uint64_t ReturnAddresses = 8;
   for (auto [Start, Size] :
        prepareEffektLimitChecks(MF, ReturnAddresses, AArch64::NZCV))
     insertLimitCheck(MF, *Start, Size, TII, TRI);

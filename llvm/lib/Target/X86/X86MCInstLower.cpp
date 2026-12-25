@@ -859,7 +859,8 @@ void X86AsmPrinter::LowerSTATEPOINT(const MachineInstr &MI,
       Jump.setOpcode(CallOpcode == X86::CALL64r ? X86::JMP64r : X86::JMP_4);
       Jump.addOperand(CallTargetMCOp);
       EmitAndCountInstruction(Jump);
-      return EffektRoutines.emitDescriptor(*OutStreamer, MI, Ret);
+      return EffektRoutines.emitDescriptor(*OutStreamer, MI, Ret,
+                                           /*SlotInFrame=*/false);
     }
 
     // Emit call

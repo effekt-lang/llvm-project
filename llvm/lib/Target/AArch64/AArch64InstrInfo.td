@@ -792,8 +792,9 @@ def AArch64call_bti      : SDNode<"AArch64ISD::CALL_BTI",
                                 [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
                                  SDNPVariadic]>;
 
-// A call between effektcc functions: the caller pushes the return address on
-// Effekt's stack (x21) and branches; the callee returns by popping it.
+// A call between effektcc functions: the caller stores the return address in the
+// slot at the low end of its frame on Effekt's stack (at x21) and branches; the
+// callee returns by branching to it.
 def AArch64effektcall    : SDNode<"AArch64ISD::EFFEKT_CALL",
                                 SDTypeProfile<0, -1, [SDTCisPtrTy<0>]>,
                                 [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
@@ -810,8 +811,8 @@ def AArch64effektcargsend : SDNode<"AArch64ISD::EFFEKT_CARGS_END",
                                 [SDNPHasChain, SDNPSideEffect, SDNPOptInGlue,
                                  SDNPOutGlue]>;
 
-// The return of an effektcc function: pops the return address from Effekt's
-// stack (x21) and branches to it.
+// The return of an effektcc function: branches to the return address in the
+// caller's frame (at x21).
 def AArch64effektret     : SDNode<"AArch64ISD::EFFEKT_RET", SDTNone,
                                 [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
 
@@ -3721,8 +3722,8 @@ def BR  : BranchReg<0b0000, "br", [(brind GPR64:$Rn)]>;
 } // isBranch, isTerminator, isBarrier, isIndirectBranch
 
 // effektcc calls and returns (see AArch64AsmPrinter):
-//   adr x16, Lret; str x16, [x21, #-8]!; b target (or br xN); Lret:
-//   ldr x16, [x21], #8; br x16
+//   adr x16, Lret; str x16, [x21]; b target (or br xN); Lret:
+//   ldr x16, [x21]; br x16
 let isCall = 1, Defs = [LR, X16], Uses = [X21], Size = 12 in
 def EFFEKT_CALL : Pseudo<(outs), (ins variable_ops), []>, Sched<[WriteBrReg]>;
 def : Pat<(AArch64effektcall tglobaladdr:$addr), (EFFEKT_CALL tglobaladdr:$addr)>;
