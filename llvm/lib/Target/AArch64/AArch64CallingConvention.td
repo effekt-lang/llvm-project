@@ -535,6 +535,56 @@ def CC_AArch64_GHC : CallingConv<[
 ]>;
 
 let Entry = 1 in
+// Effekt: like preserve_none, but for guaranteed tail calls between functions of
+// any signature. All arguments are passed in registers; lowering rejects an
+// argument that would go on the stack, so no function pops stack arguments.
+// x20 and x21 hold the stack and its stack pointer (see int_effekt_*).
+def CC_AArch64_Effekt : CallingConv<[
+  CCIfType<[i1, i8, i16], CCPromoteToType<i32>>,
+  CCIfType<[i32], CCAssignToReg<[W22, W23,
+                                 W24, W25, W26, W27, W28,
+                                 W0, W1, W2, W3, W4, W5,
+                                 W6, W7, W10, W11,
+                                 W12, W13, W14, W9]>>,
+  CCIfType<[i64], CCAssignToReg<[X22, X23,
+                                 X24, X25, X26, X27, X28,
+                                 X0, X1, X2, X3, X4, X5,
+                                 X6, X7, X10, X11,
+                                 X12, X13, X14, X9]>>,
+  CCIf<"!State.getMachineFunction().getSubtarget<AArch64Subtarget>().isTargetWindows()",
+    CCIfType<[i32], CCAssignToReg<[W15]>>>,
+  CCIf<"!State.getMachineFunction().getSubtarget<AArch64Subtarget>().isTargetWindows()",
+    CCIfType<[i64], CCAssignToReg<[X15]>>>,
+  // floating point in all 32 registers: an effektcc function saves none
+  CCIfType<[f32], CCAssignToReg<[S0, S1, S2, S3, S4, S5, S6, S7,
+                                 S16, S17, S18, S19, S20, S21, S22, S23,
+                                 S24, S25, S26, S27, S28, S29, S30, S31,
+                                 S8, S9, S10, S11, S12, S13, S14, S15]>>,
+  CCIfType<[f64], CCAssignToReg<[D0, D1, D2, D3, D4, D5, D6, D7,
+                                 D16, D17, D18, D19, D20, D21, D22, D23,
+                                 D24, D25, D26, D27, D28, D29, D30, D31,
+                                 D8, D9, D10, D11, D12, D13, D14, D15]>>,
+  // vectors as in AAPCS
+  CCDelegateTo<CC_AArch64_AAPCS>
+]>;
+
+// effektcc returns in the registers it passes arguments in, x0 first: an
+// effektcc function returns to Effekt code, which saves nothing across calls
+let Entry = 1 in
+def RetCC_AArch64_Effekt : CallingConv<[
+  CCIfType<[iPTR], CCBitConvertToType<i64>>,
+  CCIfType<[i1, i8, i16], CCPromoteToType<i32>>,
+  CCIfType<[i32], CCAssignToReg<[W0, W1, W2, W3, W4, W5, W6, W7,
+                                 W9, W10, W11, W12, W13, W14,
+                                 W22, W23, W24, W25, W26, W27, W28]>>,
+  CCIfType<[i64], CCAssignToReg<[X0, X1, X2, X3, X4, X5, X6, X7,
+                                 X9, X10, X11, X12, X13, X14,
+                                 X22, X23, X24, X25, X26, X27, X28]>>,
+  // floating point and vectors as in AAPCS
+  CCDelegateTo<RetCC_AArch64_AAPCS>
+]>;
+
+let Entry = 1 in
 def CC_AArch64_Preserve_None : CallingConv<[
   // VarArgs are only supported using the C calling convention.
   // This handles the non-variadic parameter case. Variadic parameters

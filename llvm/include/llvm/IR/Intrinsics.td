@@ -972,6 +972,21 @@ def int_objc_arc_annotation_bottomup_bbend  : Intrinsic<[],
 // would otherwise be unneeded.
 def int_swift_async_context_addr : Intrinsic<[llvm_ptr_ty], [], []>;
 
+// Effekt: the current stack and its stack pointer, in the registers effektcc
+// keeps them in (x20 and x21 on AArch64, r14 and r15 on x86-64; functions of
+// other calling conventions that use these must not allocate the registers, see
+// -reserve-regs-for-regalloc and -x86-reserve-effekt-stack). They are modelled as
+// inaccessible memory, so that reads fold and dead writes go away, while ordinary
+// memory is not affected.
+// An effektcc function may grow and move Effekt's stack in its prologue, which
+// LLVM does not see: every effektcc call that is not a tail call carries a deopt
+// bundle, which clobbers memory (see CallBase::hasClobberingOperandBundles), so
+// no read is reused across it.
+def int_effekt_get_stack : DefaultAttrsIntrinsic<[llvm_ptr_ty], [], [IntrReadMem, IntrInaccessibleMemOnly]>;
+def int_effekt_set_stack : DefaultAttrsIntrinsic<[], [llvm_ptr_ty], [IntrWriteMem, IntrInaccessibleMemOnly]>;
+def int_effekt_get_sp : DefaultAttrsIntrinsic<[llvm_ptr_ty], [], [IntrReadMem, IntrInaccessibleMemOnly]>;
+def int_effekt_set_sp : DefaultAttrsIntrinsic<[], [llvm_ptr_ty], [IntrWriteMem, IntrInaccessibleMemOnly]>;
+
 //===--------------------- Code Generator Intrinsics ----------------------===//
 //
 def int_returnaddress : DefaultAttrsIntrinsic<[llvm_anyptr_ty], [llvm_i32_ty],

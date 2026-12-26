@@ -398,6 +398,8 @@ public:
   Value *getSafeStackPointerLocation(
       IRBuilderBase &IRB, const LibcallLoweringInfo &Libcalls) const override;
 
+  Register getEffektStackRegister(bool StackPointer) const override;
+
   /// If a physical register, this returns the register that receives the
   /// exception address on entry to an EH pad.
   Register

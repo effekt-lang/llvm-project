@@ -93,6 +93,10 @@ AArch64RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
     // used for passing STG regs around
     return CSR_AArch64_NoRegs_SaveList;
 
+  case CallingConv::Effekt:
+    // The return address is on Effekt's stack, not in the link register.
+    return CSR_AArch64_NoRegs_SaveList;
+
   case CallingConv::PreserveNone:
     // FIXME: Windows likely need this to be altered for properly unwinding.
     return CSR_AArch64_NoneRegs_SaveList;
@@ -274,6 +278,8 @@ AArch64RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
   if (CC == CallingConv::GHC)
     // This is academic because all GHC calls are (supposed to be) tail calls
     return SCS ? CSR_AArch64_NoRegs_SCS_RegMask : CSR_AArch64_NoRegs_RegMask;
+  if (CC == CallingConv::Effekt)
+    return CSR_AArch64_NoRegs_RegMask;
   if (CC == CallingConv::PreserveNone)
     return SCS ? CSR_AArch64_NoneRegs_SCS_RegMask
                : CSR_AArch64_NoneRegs_RegMask;
@@ -379,6 +385,10 @@ AArch64RegisterInfo::getThisReturnPreservedMask(const MachineFunction &MF,
   // In case that the calling convention does not use the same register for
   // both, the function should return NULL (does not currently apply)
   assert(CC != CallingConv::GHC && "should not be GHC calling convention.");
+  // effektcc passes the first argument in x22 and returns in x0, and preserves
+  // no registers.
+  if (CC == CallingConv::Effekt)
+    return nullptr;
   if (MF.getSubtarget<AArch64Subtarget>().isTargetDarwin())
     return CSR_Darwin_AArch64_AAPCS_ThisReturn_RegMask;
   return CSR_AArch64_AAPCS_ThisReturn_RegMask;
@@ -456,6 +466,13 @@ AArch64RegisterInfo::getStrictlyReservedRegs(const MachineFunction &MF) const {
 
   if (hasBasePointer(MF))
     markSuperRegs(Reserved, AArch64::W19);
+
+  // effektcc functions check the limit of Effekt's stack with x16 and x17, at
+  // any point (see AArch64EffektFrames.cpp).
+  if (MF.getFunction().getCallingConv() == CallingConv::Effekt) {
+    markSuperRegs(Reserved, AArch64::W16);
+    markSuperRegs(Reserved, AArch64::W17);
+  }
 
   // SLH uses register W16/X16 as the taint register.
   if (MF.getFunction().hasFnAttribute(Attribute::SpeculativeLoadHardening))
@@ -685,6 +702,8 @@ bool AArch64RegisterInfo::isArgumentRegister(const MachineFunction &MF,
     report_fatal_error("Unsupported calling convention.");
   case CallingConv::GHC:
     return HasReg(CC_AArch64_GHC_ArgRegs, Reg);
+  case CallingConv::Effekt:
+    return HasReg(CC_AArch64_Effekt_ArgRegs, Reg);
   case CallingConv::PreserveNone:
     if (!MF.getFunction().isVarArg())
       return HasReg(CC_AArch64_Preserve_None_ArgRegs, Reg);

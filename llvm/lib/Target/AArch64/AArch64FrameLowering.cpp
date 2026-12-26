@@ -570,6 +570,15 @@ bool AArch64FrameLowering::hasFPImpl(const MachineFunction &MF) const {
   const TargetRegisterInfo *RegInfo = MF.getSubtarget().getRegisterInfo();
   const AArch64FunctionInfo &AFI = *MF.getInfo<AArch64FunctionInfo>();
 
+  // The frames of effektcc functions live on Effekt's stack, which moves when
+  // it grows: they hold no pointers into it, and so no frame pointer.
+  if (MF.getFunction().getCallingConv() == CallingConv::Effekt) {
+    if (MFI.hasVarSizedObjects() || RegInfo->hasStackRealignment(MF))
+      reportFatalUsageError(
+          "effektcc: a function needs a frame pointer: " + MF.getName());
+    return false;
+  }
+
   // Win64 EH requires a frame pointer if funclets are present, as the locals
   // are accessed off the frame pointer in both the parent function and the
   // funclets.
@@ -923,7 +932,8 @@ AArch64FrameLowering::findScratchNonCalleeSaveRegister(MachineBasicBlock *MBB,
   // preserve_none functions may be using X9 to pass arguments,
   // so prefer to pick an available register below.
   if (&MF->front() == MBB &&
-      MF->getFunction().getCallingConv() != CallingConv::PreserveNone)
+      MF->getFunction().getCallingConv() != CallingConv::PreserveNone &&
+      MF->getFunction().getCallingConv() != CallingConv::Effekt)
     return AArch64::X9;
 
   const AArch64Subtarget &Subtarget = MF->getSubtarget<AArch64Subtarget>();

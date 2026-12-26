@@ -28846,6 +28846,11 @@ SDValue X86TargetLowering::LowerFRAME_TO_ARGS_OFFSET(SDValue Op,
   return DAG.getIntPtrConstant(2 * RegInfo->getSlotSize(), SDLoc(Op));
 }
 
+Register
+X86TargetLowering::getEffektStackRegister(bool StackPointer) const {
+  return StackPointer ? X86::R15 : X86::R14;
+}
+
 Register X86TargetLowering::getExceptionPointerRegister(
     const Constant *PersonalityFn) const {
   if (classifyEHPersonality(PersonalityFn) == EHPersonality::CoreCLR)

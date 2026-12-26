@@ -77,6 +77,7 @@ extern "C" LLVM_C_ABI void LLVMInitializeX86Target() {
   initializeX86FixupBWInstLegacyPass(PR);
   initializeCompressEVEXLegacyPass(PR);
   initializeFixupLEAsLegacyPass(PR);
+  initializeX86EffektFramesPass(PR);
   initializeX86FPStackifierLegacyPass(PR);
   initializeX86FixupSetCCLegacyPass(PR);
   initializeX86CallFrameOptimizationLegacyPass(PR);
@@ -573,6 +574,10 @@ void X86PassConfig::addPreEmitPass() {
   }
   addPass(createX86CompressEVEXLegacyPass());
   addPass(createX86InsertX87WaitLegacyPass());
+
+  // Frames of effektcc functions live on Effekt's stack. After the passes that
+  // look at calls and at instructions that use the frame.
+  addPass(createX86EffektFramesPass());
 }
 
 void X86PassConfig::addPreEmitPass2() {

@@ -10,6 +10,7 @@
 #define LLVM_LIB_TARGET_X86_X86ASMPRINTER_H
 
 #include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/CodeGen/EffektFrames.h"
 #include "llvm/CodeGen/FaultMaps.h"
 #include "llvm/CodeGen/StackMaps.h"
 #include "llvm/Passes/CodeGenPassBuilder.h"
@@ -108,6 +109,11 @@ private:
   void LowerSTACKMAP(const MachineInstr &MI);
   void LowerPATCHPOINT(const MachineInstr &MI, X86MCInstLower &MCIL);
   void LowerSTATEPOINT(const MachineInstr &MI, X86MCInstLower &MCIL);
+
+  /// The sharers and erasers of the current function's frames on Effekt's stack.
+  EffektFrameRoutines EffektRoutines;
+  void emitEffektFrameRoutine(ArrayRef<uint64_t> Entries, uint64_t Size,
+                              bool Share);
   void LowerFAULTING_OP(const MachineInstr &MI, X86MCInstLower &MCIL);
   void LowerPATCHABLE_OP(const MachineInstr &MI, X86MCInstLower &MCIL);
 

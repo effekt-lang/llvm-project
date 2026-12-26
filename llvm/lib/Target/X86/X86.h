@@ -343,6 +343,9 @@ public:
 
 FunctionPass *createX86InsertX87WaitLegacyPass();
 
+/// Puts the frames of effektcc functions on Effekt's stack.
+FunctionPass *createX86EffektFramesPass();
+
 /// This pass optimizes arithmetic based on knowledge that is only used by
 /// a reduction sequence and is therefore safe to reassociate in interesting
 /// ways.
@@ -486,6 +489,7 @@ FunctionPass *createX86ArgumentStackSlotLegacyPass();
 void initializeCompressEVEXLegacyPass(PassRegistry &);
 void initializeX86FixupBWInstLegacyPass(PassRegistry &);
 void initializeFixupLEAsLegacyPass(PassRegistry &);
+void initializeX86EffektFramesPass(PassRegistry &);
 void initializeX86ArgumentStackSlotLegacyPass(PassRegistry &);
 void initializeX86AsmPrinterPass(PassRegistry &);
 void initializeX86FixupInstTuningLegacyPass(PassRegistry &);

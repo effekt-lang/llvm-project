@@ -142,6 +142,10 @@ bool X86CallFrameOptimizationImpl::isLegal(MachineFunction &MF) {
   if (NoX86CFOpt.getValue())
     return false;
 
+  // The stack arguments of C calls from effektcc functions go on the C stack.
+  if (MF.getFunction().getCallingConv() == CallingConv::Effekt)
+    return false;
+
   // We can't encode multiple DW_CFA_GNU_args_size or DW_CFA_def_cfa_offset
   // in the compact unwind encoding that Darwin uses. So, bail if there
   // is a danger of that being generated.

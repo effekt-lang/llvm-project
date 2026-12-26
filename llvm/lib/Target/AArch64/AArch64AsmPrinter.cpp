@@ -35,6 +35,7 @@
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/CodeGen/AsmPrinter.h"
+#include "llvm/CodeGen/EffektFrames.h"
 #include "llvm/CodeGen/FaultMaps.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -352,6 +353,10 @@ private:
   void PrintDebugValueComment(const MachineInstr *MI, raw_ostream &OS);
 
   void emitFunctionBodyEnd() override;
+  /// The sharers and erasers of the current function's frames on Effekt's stack.
+  EffektFrameRoutines EffektRoutines;
+  void emitEffektFrameRoutine(MCSymbol *Symbol, ArrayRef<uint64_t> Entries,
+                              uint64_t Size, bool Share);
   void emitGlobalAlias(const Module &M, const GlobalAlias &GA) override;
 
   MCSymbol *GetCPISymbol(unsigned CPID) const override;
@@ -1152,6 +1157,152 @@ void AArch64AsmPrinter::emitLOHs() {
 void AArch64AsmPrinter::emitFunctionBodyEnd() {
   if (!AArch64FI->getLOHRelated().empty())
     emitLOHs();
+  EffektRoutines.emitRoutines([&](MCSymbol *Symbol, ArrayRef<uint64_t> Entries,
+                                  uint64_t Size, bool Share) {
+    emitEffektFrameRoutine(Symbol, Entries, Size, Share);
+  });
+}
+
+// The sharer (or eraser) of a frame on Effekt's stack, with the C calling
+// convention: it receives the start of the frame, shares (or erases) the
+// values the entries stand for, and tail calls the sharer (or eraser) of the
+// next frame, named right before its return address. The one at the bottom of a
+// stack returns.
+void AArch64AsmPrinter::emitEffektFrameRoutine(MCSymbol *Symbol,
+                                               ArrayRef<uint64_t> Entries,
+                                               uint64_t Size, bool Share) {
+  OutStreamer->emitCodeAlignment(Align(4), getSubtargetInfo());
+  OutStreamer->emitLabel(Symbol);
+  auto Emit = [&](const MCInst &Inst) { EmitToStreamer(*OutStreamer, Inst); };
+  auto Branch = [&](unsigned Opcode, MCRegister Reg, MCSymbol *Target) {
+    MCInstBuilder Inst(Opcode);
+    if (Reg)
+      Inst.addReg(Reg);
+    Emit(Inst.addExpr(MCSymbolRefExpr::create(Target, OutContext)));
+  };
+  // stp x0, x30, [sp, #-16]!; load the argument into x0; bl Routine;
+  // ldp x0, x30, [sp], #16
+  auto Call = [&](const char *Routine, const MCInst &LoadArgument) {
+    Emit(MCInstBuilder(AArch64::STPXpre)
+             .addReg(AArch64::SP)
+             .addReg(AArch64::X0)
+             .addReg(AArch64::LR)
+             .addReg(AArch64::SP)
+             .addImm(-2));
+    Emit(LoadArgument);
+    Branch(AArch64::BL, MCRegister(), GetExternalSymbolSymbol(Routine));
+    Emit(MCInstBuilder(AArch64::LDPXpost)
+             .addReg(AArch64::SP)
+             .addReg(AArch64::X0)
+             .addReg(AArch64::LR)
+             .addReg(AArch64::SP)
+             .addImm(2));
+  };
+  // Where objects are freed, out of line: the label to come from (with the
+  // object in x1) and the one to go back to
+  SmallVector<std::pair<MCSymbol *, MCSymbol *>> Frees;
+  // The reference count is the first word of an object or a resumption, and 0
+  // for the last reference. Only objects may be null.
+  for (uint64_t Entry : Entries) {
+    uint64_t Offset = Entry >> 2;
+    if (Offset % 8 != 0 || Offset / 8 >= 4096)
+      report_fatal_error("effektcc: a frame slot out of reach of ldr");
+    bool IsObject = (Entry & 3) == 1;
+    bool IsResumption = (Entry & 3) == 2;
+    auto Load = [&](MCRegister Reg) -> MCInst {
+      return MCInstBuilder(AArch64::LDRXui)
+          .addReg(Reg)
+          .addReg(AArch64::X0)
+          .addImm(Offset / 8);
+    };
+    if (!IsObject && !(IsResumption && Share)) {
+      Call(IsResumption ? "effekt_frame_erase_resumption"
+           : Share      ? "effekt_share"
+                        : "effekt_erase",
+           Load(AArch64::X0));
+      continue;
+    }
+    // ldr x1, [x0, #offset]; cbz x1, Done; ldr x2, [x1];
+    // add x2, x2, #1 (or cbz x2, Free; sub x2, x2, #1); str x2, [x1]; Done:
+    MCSymbol *Done = OutContext.createTempSymbol();
+    Emit(Load(AArch64::X1));
+    if (IsObject)
+      Branch(AArch64::CBZX, AArch64::X1, Done);
+    Emit(MCInstBuilder(AArch64::LDRXui)
+             .addReg(AArch64::X2)
+             .addReg(AArch64::X1)
+             .addImm(0));
+    if (!Share) {
+      MCSymbol *Free = OutContext.createTempSymbol();
+      Frees.push_back({Free, Done});
+      Branch(AArch64::CBZX, AArch64::X2, Free);
+    }
+    Emit(MCInstBuilder(Share ? AArch64::ADDXri : AArch64::SUBXri)
+             .addReg(AArch64::X2)
+             .addReg(AArch64::X2)
+             .addImm(1)
+             .addImm(0));
+    Emit(MCInstBuilder(AArch64::STRXui)
+             .addReg(AArch64::X2)
+             .addReg(AArch64::X1)
+             .addImm(0));
+    OutStreamer->emitLabel(Done);
+  }
+  // x1 = the return address of the next frame, at start + size; x0 = the
+  // start of the next frame, after it. Erasing a stack runs these routines one
+  // after the other, so x0 is the chain through them: one instruction each.
+  if (Size >= (uint64_t(1) << 24))
+    report_fatal_error("effektcc: a frame of 16 MiB or more");
+  if (Size + 8 < 4096) {
+    // ldr x1, [x0, #size]; add x0, x0, #size + 8
+    EmitToStreamer(MCInstBuilder(AArch64::LDRXui)
+                       .addReg(AArch64::X1)
+                       .addReg(AArch64::X0)
+                       .addImm(Size / 8));
+    EmitToStreamer(MCInstBuilder(AArch64::ADDXri)
+                       .addReg(AArch64::X0)
+                       .addReg(AArch64::X0)
+                       .addImm(Size + 8)
+                       .addImm(0));
+  } else {
+    // add x0, x0, #size; ldr x1, [x0], #8
+    EmitToStreamer(MCInstBuilder(AArch64::ADDXri)
+                       .addReg(AArch64::X0)
+                       .addReg(AArch64::X0)
+                       .addImm(Size & 0xfff)
+                       .addImm(0));
+    if (Size >> 12)
+      EmitToStreamer(MCInstBuilder(AArch64::ADDXri)
+                         .addReg(AArch64::X0)
+                         .addReg(AArch64::X0)
+                         .addImm(Size >> 12)
+                         .addImm(12));
+    EmitToStreamer(MCInstBuilder(AArch64::LDRXpost)
+                       .addReg(AArch64::X0)
+                       .addReg(AArch64::X1)
+                       .addReg(AArch64::X0)
+                       .addImm(8));
+  }
+  // ldur x2, [x1, #-16 or -8]; add x1, x1, x2; br x1
+  EmitToStreamer(MCInstBuilder(AArch64::LDURXi)
+                     .addReg(AArch64::X2)
+                     .addReg(AArch64::X1)
+                     .addImm(Share ? -16 : -8));
+  EmitToStreamer(MCInstBuilder(AArch64::ADDXrs)
+                     .addReg(AArch64::X1)
+                     .addReg(AArch64::X1)
+                     .addReg(AArch64::X2)
+                     .addImm(0));
+  EmitToStreamer(MCInstBuilder(AArch64::BR).addReg(AArch64::X1));
+  for (auto [Free, Done] : Frees) {
+    OutStreamer->emitLabel(Free);
+    Call("effekt_frame_erase_object", MCInstBuilder(AArch64::ORRXrs)
+                                          .addReg(AArch64::X0)
+                                          .addReg(AArch64::XZR)
+                                          .addReg(AArch64::X1)
+                                          .addImm(0));
+    Branch(AArch64::B, MCRegister(), Done);
+  }
 }
 
 /// GetCPISymbol - Return the symbol for the specified constant pool entry.
@@ -1829,6 +1980,32 @@ void AArch64AsmPrinter::LowerPATCHPOINT(MCStreamer &OutStreamer, StackMaps &SM,
 void AArch64AsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
                                         const MachineInstr &MI) {
   StatepointOpers SOpers(&MI);
+  if (isEffektStatepoint(MI)) {
+    // adr x16, Lret; str x16, [x21]; b target (or br xN);
+    // the frame descriptor; Lret:
+    MCSymbol *Ret = OutContext.createTempSymbol();
+    EmitToStreamer(OutStreamer,
+                   MCInstBuilder(AArch64::ADR)
+                       .addReg(AArch64::X16)
+                       .addExpr(MCSymbolRefExpr::create(Ret, OutContext)));
+    EmitToStreamer(OutStreamer, MCInstBuilder(AArch64::STRXui)
+                                    .addReg(AArch64::X16)
+                                    .addReg(AArch64::X21)
+                                    .addImm(0));
+    const MachineOperand &Target = SOpers.getCallTarget();
+    if (Target.isReg()) {
+      EmitToStreamer(OutStreamer,
+                     MCInstBuilder(AArch64::BR).addReg(Target.getReg()));
+    } else {
+      MCOperand Dest;
+      MCInstLowering.lowerOperand(Target, Dest);
+      EmitToStreamer(OutStreamer, MCInstBuilder(AArch64::B).addOperand(Dest));
+    }
+    // Right before the return point, the offsets from it to the sharer and
+    // the eraser of the frame it returns to (as Effekt's prefix data).
+    EffektRoutines.emitDescriptor(OutStreamer, MI, Ret, /*SlotInFrame=*/true);
+    return;
+  }
   if (unsigned PatchBytes = SOpers.getNumPatchBytes()) {
     assert(PatchBytes % 4 == 0 && "Invalid number of NOP bytes requested!");
     for (unsigned i = 0; i < PatchBytes; i += 4)
@@ -3526,6 +3703,39 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
     TmpInst.setOpcode(AArch64::BR);
     TmpInst.addOperand(MCOperand::createReg(MI->getOperand(0).getReg()));
     EmitToStreamer(*OutStreamer, TmpInst);
+    return;
+  }
+  case AArch64::EFFEKT_CALL: {
+    // adr x16, Lret; str x16, [x21]; b target (or br xN); Lret:
+    MCSymbol *Ret = OutContext.createTempSymbol();
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(AArch64::ADR)
+                       .addReg(AArch64::X16)
+                       .addExpr(MCSymbolRefExpr::create(Ret, OutContext)));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::STRXui)
+                                     .addReg(AArch64::X16)
+                                     .addReg(AArch64::X21)
+                                     .addImm(0));
+    const MachineOperand &Target = MI->getOperand(0);
+    if (Target.isReg()) {
+      EmitToStreamer(*OutStreamer,
+                     MCInstBuilder(AArch64::BR).addReg(Target.getReg()));
+    } else {
+      MCOperand Dest;
+      MCInstLowering.lowerOperand(Target, Dest);
+      EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::B).addOperand(Dest));
+    }
+    OutStreamer->emitLabel(Ret);
+    return;
+  }
+  case AArch64::EFFEKT_RET: {
+    // ldr x16, [x21]; br x16
+    EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::LDRXui)
+                                     .addReg(AArch64::X16)
+                                     .addReg(AArch64::X21)
+                                     .addImm(0));
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(AArch64::BR).addReg(AArch64::X16));
     return;
   }
   case AArch64::TCRETURNdi: {

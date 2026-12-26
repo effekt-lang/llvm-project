@@ -710,7 +710,11 @@ bool X86TargetLowering::CanLowerReturn(
 
   SmallVector<CCValAssign, 16> RVLocs;
   CCState CCInfo(CallConv, isVarArg, MF, RVLocs, Context);
-  return CCInfo.CheckReturn(Outs, RetCC_X86);
+  bool Fits = CCInfo.CheckReturn(Outs, RetCC_X86);
+  if (!Fits && CallConv == CallingConv::Effekt)
+    reportFatalUsageError("effektcc: the results of a function or call in " +
+                          MF.getName() + " do not fit in registers");
+  return Fits;
 }
 
 const MCPhysReg *X86TargetLowering::getScratchRegisters(CallingConv::ID) const {
@@ -1299,6 +1303,7 @@ static bool mayTailCallThisCC(CallingConv::ID CC) {
   case CallingConv::Win64:
   case CallingConv::X86_64_SysV:
   case CallingConv::PreserveNone:
+  case CallingConv::Effekt:
   // Callee pop conventions:
   case CallingConv::X86_ThisCall:
   case CallingConv::X86_StdCall:
@@ -1757,6 +1762,11 @@ SDValue X86TargetLowering::LowerFormalArguments(
     CCInfo.AnalyzeArgumentsSecondPass(Ins, CC_X86);
   }
 
+  const bool IsEffekt = CallConv == CallingConv::Effekt;
+  if (IsEffekt && CCInfo.getStackSize() > EffektMoreArgumentsSize)
+    reportFatalUsageError("effektcc: too many arguments of " + MF.getName());
+  SmallVector<SDValue, 8> EffektLoads;
+
   // The next loop assumes that the locations are in the same order of the
   // input arguments.
   assert(isSortedByValueNo(ArgLocs) &&
@@ -1849,6 +1859,15 @@ SDValue X86TargetLowering::LowerFormalArguments(
         } else
           ArgValue = DAG.getNode(ISD::TRUNCATE, dl, VA.getValVT(), ArgValue);
       }
+    } else if (IsEffekt) {
+      if (VA.getLocInfo() == CCValAssign::Indirect || Ins[InsIndex].Flags.isByVal())
+        reportFatalUsageError("effektcc: an argument of " + MF.getName() +
+                              " cannot be passed in memory");
+      MachinePointerInfo Info;
+      SDValue Address =
+          getEffektMoreArgument(DAG, dl, VA.getLocMemOffset(), Info);
+      ArgValue = DAG.getLoad(VA.getValVT(), dl, Chain, Address, Info, Align(8));
+      EffektLoads.push_back(ArgValue.getValue(1));
     } else {
       assert(VA.isMemLoc());
       ArgValue =
@@ -1864,6 +1883,9 @@ SDValue X86TargetLowering::LowerFormalArguments(
 
     InVals.push_back(ArgValue);
   }
+  // before the arguments of any call are stored
+  if (!EffektLoads.empty())
+    Chain = DAG.getNode(ISD::TokenFactor, dl, MVT::Other, EffektLoads);
 
   for (unsigned I = 0, E = Ins.size(); I != E; ++I) {
     if (Ins[I].Flags.isSwiftAsync()) {
@@ -1905,7 +1927,7 @@ SDValue X86TargetLowering::LowerFormalArguments(
     }
   }
 
-  unsigned StackSize = CCInfo.getStackSize();
+  unsigned StackSize = IsEffekt ? 0 : CCInfo.getStackSize();
   // Align stack specially for tail calls.
   if (shouldGuaranteeTCO(CallConv,
                          MF.getTarget().Options.GuaranteedTailCallOpt))
@@ -2162,7 +2184,26 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   // sibling calls to avoid unnecessary argument copies.
   bool IsMustTail = CLI.CB && CLI.CB->isMustTailCall();
   bool IsSibcall = false;
-  if (isTailCall) {
+  // An effektcc function returns on Effekt's stack, any other function on the C
+  // stack: neither can return in place of the other. Between effektcc functions
+  // every tail call is a sibling call: no arguments are on the stack, and all
+  // functions return in the same registers and preserve none.
+  const bool IsEffektCaller =
+      MF.getFunction().getCallingConv() == CallingConv::Effekt;
+  const bool IsEffektCallee = CallConv == CallingConv::Effekt;
+  if (IsEffektCallee && CCInfo.getStackSize() > EffektMoreArgumentsSize)
+    reportFatalUsageError("effektcc: too many arguments of a call in " +
+                          MF.getName());
+  if (IsEffektCallee && !IsEffektCaller)
+    reportFatalUsageError("effektcc: a call from a function of another calling "
+                          "convention (it cannot switch stacks): " +
+                          MF.getName());
+  if (IsEffektCaller != IsEffektCallee)
+    isTailCall = false;
+
+  if (isTailCall && IsEffektCallee) {
+    IsSibcall = true;
+  } else if (isTailCall) {
     IsSibcall = isEligibleForSiblingCallOpt(CLI, CCInfo, ArgLocs);
     isTailCall = IsSibcall || IsMustTail || ShouldGuaranteeTCO;
   }
@@ -2179,7 +2220,10 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   // Get a count of how many bytes are to be pushed on the stack.
   unsigned NumBytes = CCInfo.getAlignedCallFrameSize();
-  if (IsSibcall)
+  if (IsEffektCallee)
+    // They are not on the stack (see getEffektMoreArgument).
+    NumBytes = 0;
+  else if (IsSibcall)
     // This is a sibcall. The memory operands are available in caller's
     // own caller's stack.
     NumBytes = 0;
@@ -2198,6 +2242,17 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     // But only set if delta is greater than previous delta.
     if (FPDiff < X86Info->getTCReturnAddrDelta())
       X86Info->setTCReturnAddrDelta(FPDiff);
+  }
+
+  // The frames of effektcc functions are on Effekt's stack. A C call from one
+  // passes its stack arguments on the C stack, where rsp will be (see
+  // X86EffektFrames.cpp); the call sequence itself reserves nothing.
+  // EFFEKT_CARGS_END tells that pass their size. The two words above them are
+  // for the pass.
+  uint64_t EffektCArgBytes = 0;
+  if (IsEffektCaller && !IsEffektCallee && NumBytes != 0) {
+    EffektCArgBytes = alignTo(NumBytes, 16);
+    NumBytes = 0;
   }
 
   unsigned NumBytesToPush = NumBytes;
@@ -2310,6 +2365,18 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     Chain = DAG.getCALLSEQ_START(Chain, NumBytesToPush,
                                  NumBytes - NumBytesToPush, dl);
 
+  if (EffektCArgBytes) {
+    EVT PtrVT = getPointerTy(DAG.getDataLayout());
+    SDValue CStack = DAG.getLoad(
+        PtrVT, dl, Chain,
+        LowerExternalSymbol(DAG.getExternalSymbol("effekt_c_stack", PtrVT),
+                            DAG),
+        MachinePointerInfo());
+    Chain = CStack.getValue(1);
+    StackPtr = DAG.getNode(ISD::SUB, dl, PtrVT, CStack,
+                           DAG.getConstant(EffektCArgBytes + 16, dl, PtrVT));
+  }
+
   SDValue RetAddrFrIdx;
   // Load return address for tail calls.
   if (isTailCall && FPDiff)
@@ -2415,6 +2482,15 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
         if (ShadowReg)
           RegsToPass.push_back(std::make_pair(ShadowReg, Arg));
       }
+    } else if (IsEffektCallee) {
+      if (VA.getLocInfo() == CCValAssign::Indirect || isByVal)
+        reportFatalUsageError("effektcc: an argument of a call in " +
+                              MF.getName() + " cannot be passed in memory");
+      MachinePointerInfo Info;
+      SDValue Address =
+          getEffektMoreArgument(DAG, dl, VA.getLocMemOffset(), Info);
+      MemOpChains.push_back(
+          DAG.getStore(Chain, dl, Arg, Address, Info, Align(8)));
     } else if (!IsSibcall && (!isTailCall || (isByVal && !IsMustTail))) {
       assert(VA.isMemLoc());
       if (!StackPtr.getNode())
@@ -2775,6 +2851,14 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   if (!IsSibcall) {
     Chain = DAG.getCALLSEQ_END(Chain, NumBytesToPop, NumBytesForCalleeToPop,
                                InGlue, dl);
+    InGlue = Chain.getValue(1);
+  }
+
+  if (EffektCArgBytes) {
+    Chain = DAG.getNode(X86ISD::EFFEKT_CARGS_END, dl,
+                        DAG.getVTList(MVT::Other, MVT::Glue), Chain,
+                        DAG.getTargetConstant(EffektCArgBytes, dl, MVT::i64),
+                        InGlue);
     InGlue = Chain.getValue(1);
   }
 

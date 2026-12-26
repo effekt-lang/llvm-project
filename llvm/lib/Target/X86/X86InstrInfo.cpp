@@ -7759,6 +7759,12 @@ X86InstrInfo::foldMemoryOperandImpl(MachineFunction &MF, MachineInstr &MI,
                                     ArrayRef<unsigned> Ops, int FrameIndex,
                                     MachineInstr *&CopyMI, LiveIntervals *LIS,
                                     VirtRegMap *VRM) const {
+  // The target of a C call from an effektcc function is not read from the frame,
+  // which is not on the stack of the call (see X86EffektFrames.cpp).
+  if (MI.isCall() && MI.getOpcode() != TargetOpcode::STATEPOINT &&
+      MF.getFunction().getCallingConv() == CallingConv::Effekt)
+    return nullptr;
+
   MachineBasicBlock::iterator InsertPt = MI;
   // Check switch flag
   if (NoFusing)
@@ -10652,6 +10658,11 @@ X86InstrInfo::getOutliningCandidateInfo(
 bool X86InstrInfo::isFunctionSafeToOutlineFrom(
     MachineFunction &MF, bool OutlineFromLinkOnceODRs) const {
   const Function &F = MF.getFunction();
+
+  // The frames of effektcc functions are on Effekt's stack (see
+  // X86EffektFrames.cpp).
+  if (F.getCallingConv() == CallingConv::Effekt)
+    return false;
 
   // Does the function use a red zone? If it does, then we can't risk messing
   // with the stack.

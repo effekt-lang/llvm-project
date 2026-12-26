@@ -40,6 +40,11 @@ using namespace llvm;
 #define GET_REGINFO_TARGET_DESC
 #include "X86GenRegisterInfo.inc"
 
+static cl::opt<bool> ReserveEffektStack(
+    "x86-reserve-effekt-stack", cl::Hidden,
+    cl::desc("Reserve r14, which holds Effekt's current stack, in functions of "
+             "every calling convention"));
+
 static cl::opt<bool>
 EnableBasePointer("x86-use-base-pointer", cl::Hidden, cl::init(true),
           cl::desc("Enable use of a base pointer for complex stack frames"));
@@ -267,6 +272,7 @@ X86RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
   switch (CC) {
   case CallingConv::GHC:
   case CallingConv::HiPE:
+  case CallingConv::Effekt:
     return CSR_NoRegs_SaveList;
   case CallingConv::AnyReg:
     if (HasAVX)
@@ -412,6 +418,7 @@ X86RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
   switch (CC) {
   case CallingConv::GHC:
   case CallingConv::HiPE:
+  case CallingConv::Effekt:
     return CSR_NoRegs_RegMask;
   case CallingConv::AnyReg:
     // Callers keep R16-R31 clobbered: callees built without EGPR or by older
@@ -582,8 +589,23 @@ BitVector X86RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   for (const MCPhysReg &SubReg : subregs_inclusive(X86::RIP))
     Reserved.set(SubReg);
 
+  // Effekt's current stack is in r14: in effektcc functions, and in the others
+  // of its runtime that access it (-x86-reserve-effekt-stack). In effektcc
+  // functions, r15 is its stack pointer, and r11 is for limit checks, calls and
+  // returns, at any point (see X86EffektFrames.cpp).
+  const bool IsEffekt =
+      MF.getFunction().getCallingConv() == CallingConv::Effekt;
+  if (IsEffekt || ReserveEffektStack)
+    for (const MCPhysReg &SubReg : subregs_inclusive(X86::R14))
+      Reserved.set(SubReg);
+  if (IsEffekt)
+    for (MCPhysReg Reg : {X86::R11, X86::R15})
+      for (const MCPhysReg &SubReg : subregs_inclusive(Reg))
+        Reserved.set(SubReg);
+
   // Set the frame-pointer register and its aliases as reserved if needed.
-  if (TFI->hasFP(MF) || MF.getTarget().Options.FramePointerIsReserved(MF)) {
+  if (!IsEffekt &&
+      (TFI->hasFP(MF) || MF.getTarget().Options.FramePointerIsReserved(MF))) {
     if (MF.getInfo<X86MachineFunctionInfo>()->getFPClobberedByInvoke())
       MF.getContext().reportError(
           SMLoc(),
@@ -836,6 +858,10 @@ bool X86RegisterInfo::hasBasePointer(const MachineFunction &MF) const {
 }
 
 bool X86RegisterInfo::canRealignStack(const MachineFunction &MF) const {
+  // effektcc frames have no frame pointer (see X86FrameLowering::hasFPImpl)
+  if (MF.getFunction().getCallingConv() == CallingConv::Effekt)
+    return false;
+
   if (!TargetRegisterInfo::canRealignStack(MF))
     return false;
 

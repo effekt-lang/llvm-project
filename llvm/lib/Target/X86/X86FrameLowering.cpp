@@ -123,6 +123,15 @@ bool X86FrameLowering::needsFrameIndexResolution(
 /// allocas or if frame pointer elimination is disabled.
 bool X86FrameLowering::hasFPImpl(const MachineFunction &MF) const {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
+  // The frames of effektcc functions live on Effekt's stack, which moves when
+  // it grows: they hold no pointers into it, and so no frame pointer.
+  if (MF.getFunction().getCallingConv() == CallingConv::Effekt) {
+    if (MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken() ||
+        MFI.hasOpaqueSPAdjustment())
+      reportFatalUsageError("effektcc: a function needs a frame pointer: " +
+                            MF.getName());
+    return false;
+  }
   return (MF.getTarget().Options.DisableFramePointerElim(MF) ||
           TRI->hasStackRealignment(MF) || MFI.hasVarSizedObjects() ||
           MFI.isFrameAddressTaken() || MFI.hasOpaqueSPAdjustment() ||
@@ -1490,7 +1499,9 @@ bool X86FrameLowering::has128ByteRedZone(const MachineFunction &MF) const {
          "MF used frame lowering for wrong subtarget");
   const Function &Fn = MF.getFunction();
   const bool IsWin64CC = STI.isCallingConvWin64(Fn.getCallingConv());
-  return Is64Bit && !IsWin64CC && !Fn.hasFnAttribute(Attribute::NoRedZone);
+  // The limit check of an effektcc function covers its frame, not what is below.
+  return Is64Bit && !IsWin64CC && !Fn.hasFnAttribute(Attribute::NoRedZone) &&
+         Fn.getCallingConv() != CallingConv::Effekt;
 }
 
 /// Return true if we need to use the restricted Windows x64 prologue and

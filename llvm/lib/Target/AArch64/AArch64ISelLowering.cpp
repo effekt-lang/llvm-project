@@ -8946,6 +8946,8 @@ CCAssignFn *AArch64TargetLowering::CCAssignFnForCall(CallingConv::ID CC,
     reportFatalUsageError("unsupported calling convention");
   case CallingConv::GHC:
     return CC_AArch64_GHC;
+  case CallingConv::Effekt:
+    return CC_AArch64_Effekt;
   case CallingConv::PreserveNone:
     // The VarArg implementation makes assumptions about register
     // argument passing that do not hold for preserve_none, so we
@@ -9006,6 +9008,8 @@ AArch64TargetLowering::CCAssignFnForReturn(CallingConv::ID CC) const {
   switch (CC) {
   default:
     return RetCC_AArch64_AAPCS;
+  case CallingConv::Effekt:
+    return RetCC_AArch64_Effekt;
   case CallingConv::ARM64EC_Thunk_X64:
     return RetCC_AArch64_Arm64EC_Thunk;
   case CallingConv::CFGuard_Check:
@@ -9115,6 +9119,10 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
     assert(!Res && "Call operand has unhandled type");
     (void)Res;
   }
+  const bool IsEffekt = CallConv == CallingConv::Effekt;
+  if (IsEffekt && CCInfo.getStackSize() > EffektMoreArgumentsSize)
+    reportFatalUsageError("effektcc: too many arguments of " + MF.getName());
+  SmallVector<SDValue, 8> EffektLoads;
 
   SMEAttrs Attrs = FuncInfo->getSMEFnAttrs();
   bool IsLocallyStreaming =
@@ -9256,6 +9264,11 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
         FIN = DAG.getNode(ISD::ADD, DL, MVT::i64, Val,
                           DAG.getConstant(ObjOffset, DL, MVT::i64));
         PtrInfo = MachinePointerInfo::getUnknownStack(MF);
+      } else if (IsEffekt) {
+        if (VA.getLocInfo() == CCValAssign::Indirect)
+          reportFatalUsageError("effektcc: an argument of " + MF.getName() +
+                                " cannot be passed in memory");
+        FIN = getEffektMoreArgument(DAG, DL, ArgOffset + BEAlign, PtrInfo);
       } else {
         int FI = MFI.CreateFixedObject(ArgSize, ArgOffset + BEAlign, true);
 
@@ -9294,6 +9307,8 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
 
       ArgValue = DAG.getExtLoad(ExtType, DL, VA.getLocVT(), Chain, FIN, PtrInfo,
                                 MemVT);
+      if (IsEffekt)
+        EffektLoads.push_back(ArgValue.getValue(1));
     }
 
     if (VA.getLocInfo() == CCValAssign::Indirect) {
@@ -9347,6 +9362,9 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
     }
   }
   assert((ArgLocs.size() + ExtraArgLocs) == Ins.size());
+  // before the arguments of any call are stored
+  if (!EffektLoads.empty())
+    Chain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, EffektLoads);
 
   if (Attrs.hasStreamingCompatibleInterface()) {
     SDValue EntryPStateSM =
@@ -9444,7 +9462,7 @@ SDValue AArch64TargetLowering::LowerFormalArguments(
     }
   }
 
-  unsigned StackArgSize = CCInfo.getStackSize();
+  unsigned StackArgSize = IsEffekt ? 0 : CCInfo.getStackSize();
   bool TailCallOpt = MF.getTarget().Options.GuaranteedTailCallOpt;
   if (DoesCalleeRestoreStack(CallConv, TailCallOpt)) {
     // This is a non-standard ABI so by fiat I say we're allowed to make full
@@ -9679,7 +9697,8 @@ SDValue AArch64TargetLowering::LowerCallResult(
 /// Return true if the calling convention is one that we can guarantee TCO for.
 static bool canGuaranteeTCO(CallingConv::ID CC, bool GuaranteeTailCalls) {
   return (CC == CallingConv::Fast && GuaranteeTailCalls) ||
-         CC == CallingConv::Tail || CC == CallingConv::SwiftTail;
+         CC == CallingConv::Tail || CC == CallingConv::SwiftTail ||
+         CC == CallingConv::Effekt;
 }
 
 /// Return true if we might ever do TCO for calls with this calling convention.
@@ -9690,6 +9709,7 @@ static bool mayTailCallThisCC(CallingConv::ID CC) {
   case CallingConv::PreserveMost:
   case CallingConv::PreserveAll:
   case CallingConv::PreserveNone:
+  case CallingConv::Effekt:
   case CallingConv::Swift:
   case CallingConv::SwiftTail:
   case CallingConv::Tail:
@@ -9785,6 +9805,9 @@ static void analyzeCallOperands(const AArch64TargetLowering &TLI,
     assert(!Res && "Call operand has unhandled type");
     (void)Res;
   }
+  if (CalleeCC == CallingConv::Effekt &&
+      CCInfo.getStackSize() > TargetLowering::EffektMoreArgumentsSize)
+    reportFatalUsageError("effektcc: too many arguments of a call");
 }
 
 static SMECallAttrs
@@ -9831,6 +9854,12 @@ bool AArch64TargetLowering::isEligibleForTailCallOptimization(
   if ((CallerCC == CallingConv::C || CallerCC == CallingConv::Fast) &&
       MF.getInfo<AArch64FunctionInfo>()->isSVECC())
     CallerCC = CallingConv::AArch64_SVE_VectorCall;
+
+  // An effektcc function returns by popping its return address from Effekt's
+  // stack, any other function through the link register: neither can return in
+  // place of the other.
+  if ((CallerCC == CallingConv::Effekt) != (CalleeCC == CallingConv::Effekt))
+    return false;
 
   bool CCMatch = CallerCC == CalleeCC;
 
@@ -10286,6 +10315,15 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
 
   // Get a count of how many bytes are to be pushed on the stack.
   unsigned NumBytes = CCInfo.getStackSize();
+  if (CallConv == CallingConv::Effekt) {
+    if (MF.getFunction().getCallingConv() != CallingConv::Effekt)
+      reportFatalUsageError("effektcc: a call from a function of another "
+                            "calling convention (it cannot switch stacks): " +
+                            MF.getName());
+    // They are not on the stack (see getEffektMoreArgument), but a call that
+    // returns needs a slot for its return address at the low end of the frame.
+    NumBytes = IsTailCall ? 0 : 8;
+  }
 
   if (IsSibCall) {
     // Since we're not changing the ABI to make this a tail call, the memory
@@ -10300,6 +10338,22 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
   // arguments to begin at SP+0. Completely unused for non-tail calls.
   int FPDiff = 0;
   const Align StackAlign = Subtarget->getFrameLowering()->getStackAlign();
+
+  // The frames of effektcc functions are on Effekt's stack, not where a C
+  // callee looks for its stack arguments. A call from an effektcc function
+  // passes them on the native stack, which those frames leave alone (see
+  // AArch64EffektFrames): EFFEKT_CARGS_BEGIN makes room for them there and
+  // gives the native stack pointer in a register, EFFEKT_CARGS_END frees the
+  // room after the call. The call sequence itself reserves nothing.
+  uint64_t EffektCArgBytes = 0;
+  if (MF.getFunction().getCallingConv() == CallingConv::Effekt &&
+      CallConv != CallingConv::Effekt && NumBytes != 0 && !IsSibCall) {
+    if (IsTailCall)
+      reportFatalUsageError("effektcc: a tail call from an effektcc function "
+                            "passes arguments on the stack: " + MF.getName());
+    EffektCArgBytes = alignTo(NumBytes, StackAlign);
+    NumBytes = 0;
+  }
 
   if (IsTailCall && !IsSibCall) {
     unsigned NumReusableBytes = FuncInfo->getBytesInStackArgArea();
@@ -10421,8 +10475,16 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
     }
   }
 
-  SDValue StackPtr = DAG.getCopyFromReg(Chain, DL, AArch64::SP,
-                                        getPointerTy(DAG.getDataLayout()));
+  SDValue StackPtr;
+  if (EffektCArgBytes) {
+    StackPtr = DAG.getNode(
+        AArch64ISD::EFFEKT_CARGS_BEGIN, DL, DAG.getVTList(MVT::i64, MVT::Other),
+        Chain, DAG.getTargetConstant(EffektCArgBytes, DL, MVT::i64));
+    Chain = StackPtr.getValue(1);
+  } else {
+    StackPtr = DAG.getCopyFromReg(Chain, DL, AArch64::SP,
+                                  getPointerTy(DAG.getDataLayout()));
+  }
 
   SmallVector<std::pair<unsigned, SDValue>, 8> RegsToPass;
   SmallSet<unsigned, 8> RegsUsed;
@@ -10633,7 +10695,12 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
       unsigned LocMemOffset = VA.getLocMemOffset();
       int32_t Offset = LocMemOffset + BEAlign;
 
-      if (IsTailCall) {
+      if (CallConv == CallingConv::Effekt) {
+        if (VA.getLocInfo() == CCValAssign::Indirect || Flags.isByVal())
+          reportFatalUsageError("effektcc: an argument of a call in " +
+                                MF.getName() + " cannot be passed in memory");
+        DstAddr = getEffektMoreArgument(DAG, DL, Offset, DstInfo);
+      } else if (IsTailCall) {
         // When the frame pointer is perfectly aligned for the tail call and the
         // same stack argument is passed down intact, we can reuse it.
         if (!FPDiff && !shouldLowerTailCallStackArg(MF, VA, Arg, Flags, Offset))
@@ -10785,6 +10852,8 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
     SDValue DoEmitMarker =
         DAG.getTargetConstant(ShouldEmitMarker, DL, MVT::i32);
     Ops.insert(Ops.begin() + 2, DoEmitMarker);
+  } else if (CallConv == CallingConv::Effekt && !IsTailCall) {
+    Opc = AArch64ISD::EFFEKT_CALL;
   } else if (CallConv == CallingConv::ARM64EC_Thunk_X64) {
     Opc = AArch64ISD::CALL_ARM64EC_TO_X64;
   } else if (GuardWithBTI) {
@@ -10885,6 +10954,14 @@ AArch64TargetLowering::LowerCall(CallLoweringInfo &CLI,
 
   Chain = DAG.getCALLSEQ_END(Chain, NumBytes, CalleePopBytes, InGlue, DL);
   InGlue = Chain.getValue(1);
+
+  if (EffektCArgBytes) {
+    Chain = DAG.getNode(AArch64ISD::EFFEKT_CARGS_END, DL,
+                        DAG.getVTList(MVT::Other, MVT::Glue), Chain,
+                        DAG.getTargetConstant(EffektCArgBytes, DL, MVT::i64),
+                        InGlue);
+    InGlue = Chain.getValue(1);
+  }
 
   // Handle result values, copying them out of physregs into vregs that we
   // return.
@@ -11085,6 +11162,9 @@ AArch64TargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
     RetOps.insert(RetOps.begin() + 2, DAG.getTargetConstant(0, DL, MVT::i32));
     return DAG.getNode(AArch64ISD::TC_RETURN, DL, MVT::Other, RetOps);
   }
+
+  if (CallConv == CallingConv::Effekt)
+    return DAG.getNode(AArch64ISD::EFFEKT_RET, DL, MVT::Other, RetOps);
 
   return DAG.getNode(AArch64ISD::RET_GLUE, DL, MVT::Other, RetOps);
 }
@@ -13574,6 +13654,13 @@ getRegisterByName(const char* RegName, LLT VT, const MachineFunction &MF) const 
 
 SDValue AArch64TargetLowering::LowerADDROFRETURNADDR(SDValue Op,
                                                      SelectionDAG &DAG) const {
+  MachineFunction &MF = DAG.getMachineFunction();
+  if (MF.getFunction().getCallingConv() == CallingConv::Effekt) {
+    // x21 points to the return address at entry
+    int FI = MF.getFrameInfo().CreateFixedObject(8, 0, /*IsImmutable=*/true);
+    return DAG.getFrameIndex(FI, Op.getValueType());
+  }
+
   DAG.getMachineFunction().getFrameInfo().setFrameAddressIsTaken(true);
 
   EVT VT = Op.getValueType();
@@ -31192,7 +31279,8 @@ bool AArch64TargetLowering::isUsedByReturnOnly(SDNode *N,
 
   bool HasRet = false;
   for (SDNode *Node : Copy->users()) {
-    if (Node->getOpcode() != AArch64ISD::RET_GLUE)
+    if (Node->getOpcode() != AArch64ISD::RET_GLUE &&
+        Node->getOpcode() != AArch64ISD::EFFEKT_RET)
       return false;
     HasRet = true;
   }
@@ -32642,6 +32730,11 @@ Value *AArch64TargetLowering::getSafeStackPointerLocation(
     return UseTlsOffset(IRB, 0x48);
 
   return TargetLowering::getSafeStackPointerLocation(IRB, Libcalls);
+}
+
+Register
+AArch64TargetLowering::getEffektStackRegister(bool StackPointer) const {
+  return StackPointer ? AArch64::X21 : AArch64::X20;
 }
 
 /// If a physical register, this returns the register that receives the
